@@ -27,7 +27,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
     ap.add_argument("--user", required=True)
-    ap.add_argument("--kit", required=True, help="Kaggle dataset with the harness kit, owner/slug")
+    ap.add_argument("--kit", default=None, help="extra dataset with the harness kit (owner/slug); by default the "
+                                                "competition's own files are the kit")
     ap.add_argument("--competition", default="soup-backend-multi-lora")
     ap.add_argument("--mode", choices=["full", "dev"], default="full")
     ap.add_argument("--scenarios", default="steady,burst,hetero,tiny")
@@ -116,7 +117,7 @@ os.killpg(svc.pid, signal.SIGTERM); time.sleep(8)
     meta = {"id": f"{a.user}/{slug}", "title": slug.replace("-", " ").title(),
             "code_file": "notebook.ipynb", "language": "python", "kernel_type": "notebook", "is_private": True,
             "enable_gpu": True, "enable_internet": True, "machine_shape": "NvidiaTeslaT4",
-            "dataset_sources": [a.kit], "competition_sources": [a.competition] if a.competition else [],
+            "dataset_sources": [a.kit] if a.kit else [], "competition_sources": [a.competition] if a.competition else [],
             "kernel_sources": [], "model_sources": []}
     json.dump(meta, open(os.path.join(d, "kernel-metadata.json"), "w"), indent=1)
     print(d)
