@@ -10,6 +10,9 @@ from .api import Service, create_app
 
 
 def model_path():
+    pinned = os.environ.get("SOUP_MODEL_PATH", "")
+    if pinned and os.path.isdir(pinned):
+        return pinned
     if os.path.isdir(C.MODEL_ID):
         return C.MODEL_ID
     from huggingface_hub import snapshot_download

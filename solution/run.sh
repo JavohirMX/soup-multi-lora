@@ -16,10 +16,13 @@ fi
 # torchao 0.10 from the image breaks LoRA in current PEFT
 uv pip uninstall --system --python "$PY" -q torchao 2>/dev/null || "$PY" -m pip uninstall -y -q torchao 2>/dev/null || true
 
+# The full snapshot, including README/LICENSE/.gitattributes. A partial download makes current
+# huggingface_hub reject the cache once HF_HUB_OFFLINE is set.
 "$PY" - <<'EOF'
 from huggingface_hub import snapshot_download
-snapshot_download("Qwen/Qwen3-0.6B", allow_patterns=["*.json", "*.safetensors", "*.txt"])
+open("/tmp/soup-model-path", "w").write(snapshot_download("Qwen/Qwen3-0.6B"))
 EOF
+export SOUP_MODEL_PATH="$(cat /tmp/soup-model-path)"
 
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
