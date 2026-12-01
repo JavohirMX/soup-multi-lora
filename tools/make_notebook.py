@@ -20,6 +20,104 @@ def code(s):
             "source": s.strip("\n").splitlines(True)}
 
 
+SWEEP = r'''
+import json, signal, sys
+sys.path.insert(0, "/kaggle/working/src")
+from tools.sweep_pick import pick
+
+ROOT = "/kaggle/working/sweep"
+os.makedirs(ROOT, exist_ok=True)
+
+def wait_down():
+    for _ in range(90):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+            time.sleep(1)
+        except Exception:
+            return
+    raise RuntimeError("previous service is still answering")
+
+def start(fill, iters, log_path):
+    wait_down()
+    env = os.environ.copy()
+    env["SOUP_BATCH_FILL"] = str(fill)
+    env["SOUP_ITER_TOKENS"] = str(iters)
+    log = open(log_path, "w")
+    svc = subprocess.Popen("cd /kaggle/working/solution && exec bash run.sh",
+                           shell=True, start_new_session=True, stdout=log, stderr=subprocess.STDOUT, env=env)
+    t0 = time.time()
+    while True:
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+            break
+        except Exception:
+            time.sleep(2)
+            assert time.time() - t0 < 300 and svc.poll() is None, open(log_path).read()[-4000:]
+    print(f"ready fill={fill} iter={iters} after {time.time() - t0:.0f}s", flush=True)
+    return svc, log
+
+def stop(svc, log):
+    os.killpg(svc.pid, signal.SIGTERM)
+    try:
+        svc.wait(timeout=40)
+    except subprocess.TimeoutExpired:
+        os.killpg(svc.pid, signal.SIGKILL)
+        svc.wait(timeout=20)
+    log.close()
+    time.sleep(2)
+
+def scenario_metrics(drive_json):
+    d = json.load(open(drive_json))
+    out = {}
+    for name in ("steady", "tiny"):
+        m = d["scenarios"][name]["metrics"]
+        out[name] = {"n": m["n_jobs"], "in_sla": m["in_sla"], "makespan_s": m["makespan_s"],
+                     "ratio": m["ratio_vs_reference"], "p95": m["fast_slowdown_p95"],
+                     "batch_wait_s": m["batch_max_wait_s"]}
+    return out
+
+def drive(fill, iters, name, keep_adapters=False):
+    run = os.path.join(ROOT, name)
+    os.makedirs(os.path.join(run, "drive"), exist_ok=True)
+    svc, log = start(fill, iters, os.path.join(run, "solution.log"))
+    row = {"name": name, "fill": fill, "iter_tokens": iters}
+    try:
+        subprocess.run("python stand_drive.py --reference reference.json --out " + os.path.join(run, "drive")
+                       + " --scenarios steady,tiny", cwd=KIT, shell=True, check=True)
+        row.update(scenario_metrics(os.path.join(run, "drive", "drive.json")))
+    except Exception as e:
+        row["error"] = str(e)[-500:]
+    finally:
+        stop(svc, log)
+        if not keep_adapters:
+            subprocess.run("rm -rf " + os.path.join(run, "drive", "adapters") + " /tmp/soup-adapters", shell=True)
+    print(json.dumps(row), flush=True)
+    return row
+
+runs = [drive(fill, 4096, f"fill-{fill}-iter-4096") for fill in (0, 1024, 2048, 4096)]
+best = pick(runs)
+short = drive(best["fill"], 2048, f"fill-{best['fill']}-iter-2048")
+runs.append(short)
+winner = pick(runs)
+print("winner", winner["name"], "geo", round((winner["steady"]["ratio"] * winner["tiny"]["ratio"]) ** 0.5, 4), flush=True)
+quality_run = drive(winner["fill"], winner["iter_tokens"], "winner", keep_adapters=True)
+quality = {}
+if not quality_run.get("error"):
+    subprocess.run("python stand_quality.py --drive " + os.path.join(ROOT, "winner", "drive")
+                   + " --reference reference.json", cwd=KIT, shell=True, check=True)
+    q = json.load(open(os.path.join(ROOT, "winner", "drive", "quality.json")))
+    quality = {n: q["by_scenario"].get(n) for n in ("steady", "tiny")}
+    print("quality", json.dumps(quality), flush=True)
+    subprocess.run("rm -rf " + os.path.join(ROOT, "winner", "drive", "adapters"), shell=True)
+else:
+    quality = {"error": quality_run["error"]}
+summary = {"runs": runs, "winner": winner["name"], "quality": quality,
+           "quality_run": {k: quality_run[k] for k in ("name", "fill", "iter_tokens") if k in quality_run}}
+json.dump(summary, open(os.path.join(ROOT, "sweep.json"), "w"), indent=1)
+print(json.dumps(summary, indent=1)[:8000], flush=True)
+'''
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
@@ -31,6 +129,7 @@ def main():
     ap.add_argument("--iso", action="store_true")
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--bench-sections", default="latency,shared,mb,quality")
+    ap.add_argument("--sweep", action="store_true", help="dev only: four batch fills, then the best at a shorter iteration")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -85,6 +184,17 @@ display(Markdown(open("/kaggle/working/stand-out/score.md").read()))
 import json
 print(json.load(open("/kaggle/working/stand-out/drive/score.json")))
 """),
+        ]
+    elif a.sweep:
+        cells += [
+            md("""
+# Batch-fill sweep
+
+Fast jobs are still packed first. `SOUP_BATCH_FILL` is how many batch tokens may share that iteration
+(0, 1024, 2048, 4096). The best of those four is then repeated with `SOUP_ITER_TOKENS=2048`.
+The winner is driven once more for quality. Steady and Tiny only.
+"""),
+            code(SWEEP),
         ]
     else:
         if a.bench:

@@ -15,27 +15,37 @@ def adapter_bytes(spec, shapes, n_layers):
     return 16 * n_layers * sum(spec["r"] * (o + i) for t, (o, i) in shapes.items() if t in spec["targets"])
 
 
-def select(jobs, iter_tokens, resident, budget, shapes, n_layers):
+def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0):
     """Jobs for one iteration, earliest-deadline first within a tier.
 
-    A job is reported done only when its iteration returns, so an iteration that has a fast job
-    contains only fast jobs. Batch jobs run on the next iteration, once no fast work is waiting.
+    Fast jobs are packed first. Batch jobs join the same iteration only while the extra tokens
+    stay within ``batch_fill`` and the iteration still has room. ``batch_fill`` of 0 keeps an
+    iteration that already has a fast job free of batch work. A step that does not fit is skipped.
     """
     waiting = sorted(jobs, key=lambda j: j.priority())
-    if any(j.spec["tier"] == "fast" for j in waiting):
-        waiting = [j for j in waiting if j.spec["tier"] == "fast"]
-    sel, tok = [], 0
-    for j in waiting:
-        st = j.next_step_tokens()
-        if sel and tok + st > iter_tokens:
-            continue
-        if j.adapter is None:
-            need = adapter_bytes(j.spec, shapes, n_layers)
-            if sel and resident + need > budget:
+    fast = [j for j in waiting if j.spec["tier"] == "fast"]
+    batch = [j for j in waiting if j.spec["tier"] != "fast"]
+
+    def pack(cands, sel, tok, limit, resident):
+        for j in cands:
+            st = j.next_step_tokens()
+            if sel and tok + st > limit:
                 continue
-            resident += need
-        sel.append(j)
-        tok += st
+            if j.adapter is None:
+                need = adapter_bytes(j.spec, shapes, n_layers)
+                if sel and resident + need > budget:
+                    continue
+                resident += need
+            sel.append(j)
+            tok += st
+        return sel, tok, resident
+
+    if not fast:
+        sel, _, _ = pack(batch, [], 0, iter_tokens, resident)
+        return sel
+    sel, tok, resident = pack(fast, [], 0, iter_tokens, resident)
+    if batch_fill > 0 and tok < iter_tokens:
+        sel, _, _ = pack(batch, sel, tok, min(iter_tokens, tok + batch_fill), resident)
     return sel
 
 
@@ -100,7 +110,8 @@ def worker_main(idx, device, model_path, inbox, outbox):
         if not jobs:
             continue
         resident = sum(adapter_bytes(j.spec, base.shapes, base.n_layers) for j in jobs.values() if j.adapter)
-        sel = select(list(jobs.values()), C.ITER_TOKENS, resident, budget, base.shapes, base.n_layers)
+        sel = select(list(jobs.values()), C.ITER_TOKENS, resident, budget, base.shapes, base.n_layers,
+                     C.BATCH_FILL)
         for j in sel:
             if j.adapter is None and j.done_steps == 0:
                 outbox.put(("running", j.id, None))

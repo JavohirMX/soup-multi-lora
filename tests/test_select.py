@@ -26,3 +26,25 @@ def test_token_budget_limits_the_iteration():
     jobs = [job(f"f{i}", "fast", n=8, bs=4, deadline=i) for i in range(4)]
     sel = select(jobs, iter_tokens=20, resident=0, budget=10**12, shapes=SHAPES, n_layers=1)
     assert len(sel) == 1 and sel[0].id == "f0"
+
+
+def test_fill_includes_batch_after_fast():
+    jobs = [job("b", "batch", deadline=10), job("f", "fast", deadline=100)]
+    sel = select(jobs, iter_tokens=10_000, resident=0, budget=10**12, shapes=SHAPES, n_layers=1, batch_fill=100)
+    assert [j.id for j in sel] == ["f", "b"]
+
+
+def test_oversized_batch_step_is_skipped():
+    big = job("b", "batch", n=8, bs=8, deadline=1)  # one step of 32 tokens
+    fast = job("f", "fast", deadline=100)           # one step of 16 tokens
+    sel = select([big, fast], iter_tokens=10_000, resident=0, budget=10**12, shapes=SHAPES, n_layers=1,
+                 batch_fill=20)
+    assert [j.id for j in sel] == ["f"]
+
+
+def test_full_fast_iteration_leaves_no_room():
+    fast = [job(f"f{i}", "fast", n=8, bs=4, deadline=i) for i in range(3)]
+    batch = job("b", "batch", deadline=0)
+    sel = select(fast + [batch], iter_tokens=20, resident=0, budget=10**12, shapes=SHAPES, n_layers=1,
+                 batch_fill=10_000)
+    assert [j.id for j in sel] == ["f0"]
