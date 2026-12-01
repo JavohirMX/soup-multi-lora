@@ -11,9 +11,9 @@ PORT = _f("SOUP_PORT", 8000)
 ADAPTER_DIR = os.environ.get("SOUP_ADAPTER_DIR", "/tmp/soup-adapters")
 
 # engine
-MB_TOKENS = _f("SOUP_MB_TOKENS", 6144)        # real tokens per forward/backward micro-batch
+MB_TOKENS = _f("SOUP_MB_TOKENS", 3072)        # real tokens per forward/backward; 6144 OOMs on a 15 GB T4
 MB_PAD = _f("SOUP_MB_PAD", 8192)              # rows x longest row per micro-batch (attention padding)
-ITER_TOKENS = _f("SOUP_ITER_TOKENS", 16384)   # tokens of all steps trained together in one iteration
+ITER_TOKENS = _f("SOUP_ITER_TOKENS", 4096)    # tokens of one iteration; a fast job is not done until it returns
 CE_CHUNK = _f("SOUP_CE_CHUNK", 1024)          # answer tokens per lm_head chunk
 GRAD_CKPT = _f("SOUP_GRAD_CKPT", 0)
 ADAPTER_MEM_GB = _f("SOUP_ADAPTER_MEM_GB", 6.0)  # resident adapter weights + grads + Adam states per GPU

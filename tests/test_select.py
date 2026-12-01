@@ -1,0 +1,28 @@
+from service.engine import JobRun
+from service.worker import select
+
+SHAPES = {"q_proj": (8, 8)}
+
+
+def job(jid, tier, n=4, bs=4, deadline=0):
+    rows = [([1, 2, 3, 4], [-100, -100, 3, 4])] * n
+    return JobRun({"id": jid, "tier": tier, "deadline": deadline, "arrival": 0, "r": 4, "alpha": 8,
+                   "targets": ["q_proj"], "lr": 1e-4, "epochs": 1, "batch_size": bs, "seed": 1, "rows": rows})
+
+
+def test_fast_iteration_excludes_batch():
+    jobs = [job("b", "batch", deadline=10), job("f", "fast", deadline=100)]
+    sel = select(jobs, iter_tokens=10_000, resident=0, budget=10**12, shapes=SHAPES, n_layers=1)
+    assert [j.id for j in sel] == ["f"]
+
+
+def test_batch_runs_when_no_fast_is_waiting():
+    jobs = [job("b2", "batch", deadline=20), job("b1", "batch", deadline=5)]
+    sel = select(jobs, iter_tokens=10_000, resident=0, budget=10**12, shapes=SHAPES, n_layers=1)
+    assert [j.id for j in sel] == ["b1", "b2"]
+
+
+def test_token_budget_limits_the_iteration():
+    jobs = [job(f"f{i}", "fast", n=8, bs=4, deadline=i) for i in range(4)]
+    sel = select(jobs, iter_tokens=20, resident=0, budget=10**12, shapes=SHAPES, n_layers=1)
+    assert len(sel) == 1 and sel[0].id == "f0"

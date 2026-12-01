@@ -16,9 +16,16 @@ def adapter_bytes(spec, shapes, n_layers):
 
 
 def select(jobs, iter_tokens, resident, budget, shapes, n_layers):
-    """Fast jobs first, then earliest deadline, until the iteration's token budget is used."""
+    """Jobs for one iteration, earliest-deadline first within a tier.
+
+    A job is reported done only when its iteration returns, so an iteration that has a fast job
+    contains only fast jobs. Batch jobs run on the next iteration, once no fast work is waiting.
+    """
+    waiting = sorted(jobs, key=lambda j: j.priority())
+    if any(j.spec["tier"] == "fast" for j in waiting):
+        waiting = [j for j in waiting if j.spec["tier"] == "fast"]
     sel, tok = [], 0
-    for j in sorted(jobs, key=lambda j: j.priority()):
+    for j in waiting:
         st = j.next_step_tokens()
         if sel and tok + st > iter_tokens:
             continue

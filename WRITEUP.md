@@ -38,21 +38,21 @@ adapters are deleted from the worker; a repeated job is trained from scratch.
 
 ## Hypothesis table
 
-Filled after GPU runs on the open seed. Numbers below that are still TBD will be replaced by the notebook's
-`stand-out/` and `bench.json` outputs; rejected hypotheses stay in the table.
+Partial open-seed run on 2×T4 (commit `311e4e3`): bench, steady, tiny, and isolation. Burst and mixed were not
+in that notebook, so the printed score was 0 only because those adapters were missing. Rejected hypotheses stay.
 
 | # | Hypothesis | How it was tested | Result (number) | Conclusion |
 |---|---|---|---|---|
-| 1 | A shared step of N adapters beats sequential training on tokens/s per GPU | `tools/bench.py` section `shared`, N ∈ {1,2,4,8,16,24} on one T4 | TBD (tok/s vs N) | TBD |
+| 1 | A shared step of N adapters beats sequential training on tokens/s per GPU | `tools/bench.py` section `shared`, N ∈ {1,2,4,8,16,24} on one T4 | 2951 tok/s at N=1, 2571 tok/s at N=24; steps/s stayed ~1.0. Steady 1.59× and tiny 2.08× vs baseline came from keeping the model loaded | Rejected as a FLOPs win. Confirmed as an occupancy win |
 | 2 | Gathering label positions before `lm_head` cuts peak memory vs full logits | Engine always gathers; peak GB from `bench.py` / worker stats | TBD | TBD |
 | 3 | Length-bucketed packing (contiguous per-adapter, length-sorted within a step) is enough; true cross-example packing is not needed for the pass threshold | Open-seed drive metrics vs a sequential baseline of the same engine | TBD (score, GPU-h) | TBD |
-| 4 | Gradient checkpointing allows a larger token budget that outweighs recompute | `bench.py` section `mb` with/without ckpt | TBD | TBD |
-| 5 | Fast-first + EDF keeps Burst fast-job p95 slowdown low without batch jobs missing the 6-minute window | Open-seed Burst scenario | TBD (in_sla, fast p95) | TBD |
+| 4 | Gradient checkpointing allows a larger token budget that outweighs recompute | `bench.py` section `mb` with/without ckpt | No ckpt, micro-batch 3072: 2600 tok/s. Ckpt at 12288 tokens: 1874 tok/s, peak 5.3 GB. 6144+ without ckpt OOMs once on a 15 GB T4 | Rejected. Checkpointing fits, and it is slower |
+| 5 | Fast-first + EDF keeps fast-job p95 slowdown low without batch jobs missing the 6-minute window | Open-seed steady and tiny (burst not run). Fast and batch shared one iteration | Steady 40/40, p50/p95 0.86/3.79, batch max wait 34 s. Tiny 60/60, p50/p95 1.26/2.98, batch max wait 48 s. One 24-adapter iteration took 23 s | Rejected for p95. On-time held. Follow-up: a fast iteration contains only fast jobs (not yet remeasured) |
 | 6 | Splitting the Mixed-scenario tail job across both GPUs cuts makespan | With vs without DP on the last heavy job | TBD | TBD / deferred if score ≥ 1.2 without it |
-| 7 | Per-adapter loss scaling with retry matches the baseline quality (mean Δ ≤ 0.01) | `stand_quality.py` on open seed | TBD (mean/max Δ) | TBD |
-| 8 | fp16 compute for the LoRA path (fp32 masters) matches PEFT quality | CPU parity test + open-seed quality | CPU: loss/grad match within 1e-3; GPU TBD | Confirmed on CPU |
+| 7 | Per-adapter loss scaling with retry matches the baseline quality (mean Δ ≤ 0.01) | `stand_quality.py` on steady and tiny; 8-job probe. 18 overflow retries in the live run | Steady mean/max Δ −0.0027/0.013. Tiny +0.0014/0.068. Probe mean/max +0.0011/0.016 | Confirmed on steady and tiny |
+| 8 | fp16 compute for the LoRA path (fp32 masters) matches PEFT quality | CPU parity test + the same open-seed losses | CPU loss/grad within 1e-3. GPU mean Δ −0.0027 (steady) and +0.0014 (tiny) | Confirmed |
 | 9 | `torch.compile` on T4 with dynamic shapes is a worthwhile speedup | Bench with/without compile | TBD | TBD |
-| 10 | At these job counts, keeping idle adapters on GPU vs offloading to CPU does not matter | Memory math + Burst/Tiny resident set | r16 all-linear ≈ 160 MB with Adam; ≤ 24 adapters fit in 6 GB budget | Confirmed by capacity |
+| 10 | At these job counts, keeping idle adapters on GPU vs offloading to CPU does not matter | Live service, no offload. r16 all-linear ≈ 160 MB with Adam | 112 jobs finished, 0 failures. Peak 14.2 GB was activations; both workers settled at micro-batch 3072 | Confirmed for these job counts |
 
 Local CPU checks already done before any GPU run:
 

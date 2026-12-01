@@ -2,11 +2,4 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-harness-kit/
-backend-brief-en.pdf
-*.zip
-results/
-quick/
-ref-quick.json
-notebook/output/
 .DS_Store

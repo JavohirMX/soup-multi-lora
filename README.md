@@ -16,7 +16,7 @@ solution/          # what run_stand.sh starts (bash run.sh)
   service/         # FastAPI + workers + packed multi-LoRA engine
 tools/             # make_notebook.py, bench.py
 tests/             # formatting / forward-backward / isolation / export (CPU)
-harness-kit/       # local copy of the competition harness (gitignored)
+local/             # downloaded notebook, harness kit, brief (machine-local, not in git)
 ```
 
 ## Local (CPU, Mac)
@@ -27,7 +27,7 @@ HF_HUB_OFFLINE=1 uv run pytest -q
 # smoke the API against the kit's quick scenarios (~5 min on CPU)
 cd solution && HF_HUB_OFFLINE=1 SOUP_ADAPTER_DIR=/tmp/soup-adapters uv run --project .. python -m service.main
 # other terminal:
-cd harness-kit && python fake_ref.py Qwen/Qwen3-0.6B ../ref-quick.json
+cd local/harness-kit && python fake_ref.py Qwen/Qwen3-0.6B ../ref-quick.json
 python stand_drive.py --reference ../ref-quick.json --out ../quick --quick
 ```
 
