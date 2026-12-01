@@ -57,17 +57,23 @@ Packing batch rows into the fast iteration is why p95 died. A fast step cannot f
 
 ## 4. Batch gap
 
-Not run yet. `SOUP_BATCH_FILL` stays 0. `SOUP_BATCH_GAP` is the token cap of one batch iteration that runs after a fast iteration has already returned. It is skipped when any fast job still on that GPU has 45 s or less until its deadline. Each setting is driven twice, because Tiny moved 12 s between two identical runs.
+`SOUP_BATCH_FILL` stayed 0. `SOUP_BATCH_GAP` is the token cap of one batch iteration that runs after a fast iteration has already returned. It is skipped when any fast job still on that GPU has 45 s or less until its deadline. Each setting was driven twice.
 
-| run | gap | repeat | steady ratio | steady p95 | steady makespan | tiny ratio | tiny p95 | tiny makespan | in SLA |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| gap-0 | 0 | 1 |  |  |  |  |  |  |  |
-| gap-0 | 0 | 2 |  |  |  |  |  |  |  |
-| gap-512 | 512 | 1 |  |  |  |  |  |  |  |
-| gap-512 | 512 | 2 |  |  |  |  |  |  |  |
-| gap-1024 | 1024 | 1 |  |  |  |  |  |  |  |
-| gap-1024 | 1024 | 2 |  |  |  |  |  |  |  |
+Dev notebook version 6, commit `c4ae4e7`. Files: `local/sweep-gap/`. Every run was 40/40 and 60/60 on time. The two controls agree: Steady 245.7–245.8 s, Tiny 184.8–184.9 s, fast p95 about 0.65 and 0.80. The Tiny result of 196 s from the fill-sweep quality re-drive was the odd run.
 
-A gap is worth a four-scenario run only if its worse Tiny makespan beats the worse control by more than 8 s, Steady is not more than 3 s slower, both repeats are fully in SLA, and both fast p95 values stay at or below 0.90.
+| run | gap | steady ratio | steady p95 | steady makespan | tiny ratio | tiny p95 | tiny makespan | batch wait steady / tiny |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gap-0, repeat 1 | 0 | 1.609 | 0.65 | 245.8 s | 1.929 | 0.79 | 184.9 s | 33 / 75 s |
+| gap-0, repeat 2 | 0 | 1.610 | 0.67 | 245.7 s | 1.930 | 0.80 | 184.8 s | 34 / 73 s |
+| gap-512, repeat 1 | 512 | 1.610 | 1.30 | 245.7 s | 1.915 | 1.55 | 186.2 s | 27 / 59 s |
+| gap-512, repeat 2 | 512 | 1.611 | 1.35 | 245.5 s | 1.888 | 1.62 | 189.0 s | 27 / 64 s |
+| gap-1024, repeat 1 | 1024 | 1.609 | 1.38 | 245.7 s | 1.958 | 1.84 | 182.1 s | 27 / 61 s |
+| gap-1024, repeat 2 | 1024 | 1.607 | 1.37 | 246.0 s | 1.965 | 1.79 | 181.5 s | 27 / 60 s |
 
-**Decision.** Pending.
+**Decision.** Do not take the gap forward. The worse Tiny repeat at 1024 is 182.1 s, about 3 s ahead of the worse control (184.9 s), short of the 8 s bar. Fast p95 is about 1.8, above 0.90. Gap 512 made Tiny slower. Steady's makespan stayed inside 245.5–246.0 s, the same place it sat for every fill. Batch wait fell, and the clock did not.
+
+## 5. Compile bench and a full stand at fill 2048
+
+Not run yet. The packed step is already about 2,500–3,000 tokens/s, and Steady's 245.7 s finish did not move when the schedule changed, so the next probe compiles that packed step and measures tokens/s. The service stays eager. A second probe in the same notebook runs the full open-seed harness at `SOUP_BATCH_FILL=2048` (gap 0), which is the setting that brought Tiny from 184.6 s to 175.5 s. If Tiny were 2.032× and the other three scenarios stayed at the locked numbers, the score would be about 1.840 instead of 1.821. Burst and Mixed have not been run with that fill. A fast p95 past 3× baseline can miss the deadline on a larger fast job and zero the score.
+
+**Decision.** Pending. Version 5 stays the judged run either way.

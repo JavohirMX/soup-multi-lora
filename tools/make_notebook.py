@@ -210,6 +210,8 @@ def main():
     ap.add_argument("--bench-sections", default="latency,shared,mb,quality")
     ap.add_argument("--sweep", action="store_true", help="dev only: four batch fills, then the best at a shorter iteration")
     ap.add_argument("--gap", action="store_true", help="dev only: batch gap 0, 512, and 1024, each driven twice")
+    ap.add_argument("--probes", action="store_true",
+                    help="dev only: compile bench, then the full stand at batch fill 2048")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -256,6 +258,34 @@ pathlib.Path("/tmp/soup-constraints.txt").write_text(f"torch=={torch.__version__
         cells += [
             code("""
 !bash {KIT}/run_stand.sh /kaggle/working/solution /kaggle/working/stand-out
+"""),
+            code("""
+from IPython.display import display, Markdown
+print(open("/kaggle/working/stand-out/ready.txt").read())
+display(Markdown(open("/kaggle/working/stand-out/score.md").read()))
+import json
+print(json.load(open("/kaggle/working/stand-out/drive/score.json")))
+"""),
+        ]
+    elif a.probes:
+        cells += [
+            md("""
+# Two probes
+
+First, the packed step eager and under `torch.compile` (the service itself stays eager). Then the full open-seed
+harness with `SOUP_BATCH_FILL=2048` and `SOUP_BATCH_GAP=0`.
+"""),
+            code("""
+!cd /kaggle/working/src && python tools/bench.py --sections compile --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log || true
+import json
+p = "/kaggle/working/bench.json"
+print(json.dumps(json.load(open(p)).get("compile"), indent=1)[:8000] if __import__("os").path.exists(p) else "no bench.json")
+"""),
+            code("""
+import os
+os.environ["SOUP_BATCH_FILL"] = "2048"
+os.environ["SOUP_BATCH_GAP"] = "0"
+!SOUP_BATCH_FILL=2048 SOUP_BATCH_GAP=0 bash {KIT}/run_stand.sh /kaggle/working/solution /kaggle/working/stand-out
 """),
             code("""
 from IPython.display import display, Markdown

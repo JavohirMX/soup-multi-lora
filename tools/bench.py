@@ -2,7 +2,7 @@
 """Engine benchmarks on one GPU (no HTTP): shared-step throughput vs number of adapters, single-job step latency,
 micro-batch / checkpointing variants, and a quality probe that trains open-seed jobs and scores them like the stand.
 
-  python tools/bench.py [--sections shared,latency,mb,quality] [--quality-jobs 12]
+  python tools/bench.py [--sections shared,latency,mb,quality,compile] [--quality-jobs 12]
 """
 import argparse
 import json
@@ -98,6 +98,51 @@ def sec_mb(base, out):
     out["mb"] = res
 
 
+def _shared_points(base, hook=None):
+    """Same packed shapes as sec_shared. hook(engine) may replace the forward before the timed steps."""
+    res = []
+    for n in (1, 2, 4, 8, 16, 24):
+        eng = Engine(base)
+        if hook is not None:
+            hook(eng)
+        jobs = [synth_job(f"j{i}", 400, 8, 120, 500, seed=i) for i in range(n)]
+        torch.cuda.synchronize()
+        tw = time.time()
+        timed(eng, jobs, 1)
+        torch.cuda.synchronize()
+        warmup_s = time.time() - tw
+        torch.cuda.reset_peak_memory_stats()
+        dt, tok = timed(eng, jobs, 4)
+        res.append({"adapters": n, "iter_s": round(dt / 4, 3), "tok_per_s": round(tok / dt),
+                    "warmup_s": round(warmup_s, 2),
+                    "peak_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)})
+        print("compile-point", res[-1], flush=True)
+        del jobs, eng
+        torch.cuda.empty_cache()
+    return res
+
+
+def sec_compile(base, out):
+    """Eager packed step, then the same step with torch.compile on the forward. The service stays eager."""
+    eager = _shared_points(base)
+    compiled = []
+    try:
+        def hook(eng):
+            eng.fwd.hidden = torch.compile(eng.fwd.hidden, dynamic=True)
+
+        compiled = _shared_points(base, hook)
+    except Exception:
+        compiled = {"error": traceback.format_exc()[-3000:]}
+        print("compile failed:", compiled["error"], flush=True)
+    out["compile"] = {"eager": eager, "compiled": compiled}
+    if isinstance(compiled, list):
+        by_n = {r["adapters"]: r["tok_per_s"] for r in compiled}
+        for r in eager:
+            other = by_n.get(r["adapters"])
+            if other:
+                print(f"compile speedup n={r['adapters']}: {other / r['tok_per_s']:.3f}x", flush=True)
+
+
 def sec_quality(base, out, n_jobs, kit):
     """Train open-seed jobs in one shared run and score them with the stand's own evaluation."""
     sys.path.insert(0, kit)
@@ -182,8 +227,8 @@ def main():
     out = {"gpu": torch.cuda.get_device_name(0), "torch": torch.__version__}
     for s in a.sections.split(","):
         try:
-            {"shared": sec_shared, "latency": sec_latency, "mb": sec_mb}[s](base, out) if s != "quality" else \
-                sec_quality(base, out, a.quality_jobs, kit)
+            {"shared": sec_shared, "latency": sec_latency, "mb": sec_mb, "compile": sec_compile}[s](base, out) \
+                if s != "quality" else sec_quality(base, out, a.quality_jobs, kit)
         except Exception:
             out[s] = {"error": traceback.format_exc()[-3000:]}
             print(s, "failed:", out[s]["error"], flush=True)
