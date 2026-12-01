@@ -150,13 +150,16 @@ class Engine:
                     raise
                 self.mb_tokens, self.mb_pad = self.mb_tokens // 2, self.mb_pad // 2
         found = []
-        for j in jobs:
+        for slot, j in enumerate(jobs):
             a = j.adapter
             for p in a.params:
                 if p.grad is None:
                     p.grad = torch.zeros_like(p)
             f = torch.zeros(1, device=dev)
             grads = [p.grad for p in a.params]
+            if ntok[slot] == 0:
+                found.append(f)  # no answer tokens: do not unscale / step (AdamW would still apply weight decay)
+                continue
             if dev.type == "cuda":
                 torch._amp_foreach_non_finite_check_and_unscale_(grads, f, torch.full((1,), 1.0 / a.loss_scale,
                                                                                       device=dev))
@@ -169,9 +172,17 @@ class Engine:
         results = []
         for slot, j in enumerate(jobs):
             a = j.adapter
+            if ntok[slot] == 0:
+                a.opt.zero_grad(set_to_none=True)
+                j.remaining_tokens -= sum(j.lens[i] for i in j.steps[j.done_steps])
+                j.done_steps += 1
+                j.last_loss = 0.0
+                self.stats["steps"] += 1
+                results.append((j, True))
+                continue
             if found[slot] > 0:
                 a.opt.zero_grad(set_to_none=True)
-                a.loss_scale /= 2
+                a.loss_scale = max(a.loss_scale / 2, 1.0)
                 j.overflows += 1
                 self.stats["overflows"] += 1
                 results.append((j, False))
@@ -179,9 +190,11 @@ class Engine:
             torch.nn.utils.clip_grad_norm_(a.params, 1.0, foreach=dev.type == "cuda")
             a.opt.step()
             a.opt.zero_grad(set_to_none=True)
+            if a.loss_scale < INIT_SCALE:
+                a.loss_scale = min(a.loss_scale * 2, INIT_SCALE)
             j.remaining_tokens -= sum(j.lens[i] for i in j.steps[j.done_steps])
             j.done_steps += 1
-            j.last_loss = losses[slot] / ntok[slot] if ntok[slot] else 0.0
+            j.last_loss = losses[slot] / ntok[slot]
             self.stats["steps"] += 1
             results.append((j, True))
         self.stats["iterations"] += 1
