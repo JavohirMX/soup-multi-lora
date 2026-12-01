@@ -1,0 +1,17 @@
+{
+ "id": "javohirmx/soup-multi-lora-dev",
+ "title": "Soup Multi Lora Dev",
+ "code_file": "notebook.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_internet": true,
+ "machine_shape": "NvidiaTeslaT4",
+ "dataset_sources": [],
+ "competition_sources": [
+  "soup-backend-multi-lora"
+ ],
+ "kernel_sources": [],
+ "model_sources": []
+}

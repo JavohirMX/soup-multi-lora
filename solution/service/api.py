@@ -182,6 +182,10 @@ class Service:
         jid, token = uuid.uuid4().hex, secrets.token_urlsafe(24)
         now = time.time()
         s = JobState(jid, token, v, now)
+        # deadline in the POST response is our estimate; the harness ignores it (brief §4.4) but it must be present
+        tokens_est = len(v["examples"]) * v["max_len"] * v["epochs"]
+        if s.tier == "fast":
+            s.deadline = now + max(C.FAST_MIN, 3 * estimate_baseline_s(s.total_steps, tokens_est))
         with self.lock:
             self.jobs[jid] = s
             self.counters["accepted"] += 1
