@@ -1,5 +1,5 @@
 from service.engine import JobRun
-from service.worker import select
+from service.worker import fast_has_slack, select
 
 SHAPES = {"q_proj": (8, 8)}
 
@@ -40,6 +40,19 @@ def test_oversized_batch_step_is_skipped():
     sel = select([big, fast], iter_tokens=10_000, resident=0, budget=10**12, shapes=SHAPES, n_layers=1,
                  batch_fill=20)
     assert [j.id for j in sel] == ["f"]
+
+
+def test_gap_runs_only_while_every_fast_job_has_slack():
+    now, slack = 1_000.0, 45.0
+    roomy = job("f", "fast", deadline=now + 60)
+    tight = job("g", "fast", deadline=now + 30)
+    edge = job("e", "fast", deadline=now + 45)  # more than 45 s is required, so 45 s is not enough
+    batch = job("b", "batch", deadline=now + 10)
+    assert fast_has_slack([roomy, batch], now, slack)
+    assert not fast_has_slack([roomy, tight], now, slack)
+    assert not fast_has_slack([edge], now, slack)
+    assert not fast_has_slack([batch], now, slack)
+    assert not fast_has_slack([], now, slack)
 
 
 def test_full_fast_iteration_leaves_no_room():

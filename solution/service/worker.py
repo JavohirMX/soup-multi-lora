@@ -49,6 +49,16 @@ def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0):
     return sel
 
 
+def fast_has_slack(jobs, now, slack):
+    """True when a finished fast step may be followed by one batch step.
+
+    There has to be a fast job still waiting, and every one of them needs more than ``slack``
+    seconds until its deadline. With no fast job left, the normal loop already runs batch work.
+    """
+    fast = [j for j in jobs if j.spec["tier"] == "fast"]
+    return bool(fast) and all(j.spec["deadline"] - now > slack for j in fast)
+
+
 def warmup(engine, JobRun):
     rng = random.Random(0)
     for r, targets, n_rows, L in ((16, list(engine.base.shapes), 24, 400), (8, ["q_proj", "v_proj"], 8, 900),
@@ -109,38 +119,53 @@ def worker_main(idx, device, model_path, inbox, outbox):
             pass
         if not jobs:
             continue
+
+        def run(sel):
+            for j in sel:
+                if j.adapter is None and j.done_steps == 0:
+                    outbox.put(("running", j.id, None))
+            try:
+                res = engine.iterate(sel)
+            except Exception:
+                tb = traceback.format_exc()
+                for j in sel:  # restart these jobs from scratch; give up only if they keep failing
+                    failures[j.id] = failures.get(j.id, 0) + 1
+                    fresh = JobRun(j.spec)
+                    if failures[j.id] > 3:
+                        jobs.pop(j.id, None)
+                        outbox.put(("failed", j.id, tb[-2000:]))
+                    else:
+                        jobs[j.id] = fresh
+                        outbox.put(("progress", j.id, {"done_steps": 0, "loss": None, "error": tb[-500:]}))
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                return False
+            for j, ok in res:
+                if j.done_steps >= j.total_steps:
+                    state = j.adapter.state_for_export()
+                    jobs.pop(j.id, None)
+                    j.adapter = None
+                    threading.Thread(target=export, args=(j.id, state, j.spec, j.last_loss, j.done_steps),
+                                     daemon=True).start()
+                elif ok:
+                    outbox.put(("progress", j.id, {"done_steps": j.done_steps, "loss": j.last_loss,
+                                                   "remaining_tokens": j.remaining_tokens}))
+            return True
+
         resident = sum(adapter_bytes(j.spec, base.shapes, base.n_layers) for j in jobs.values() if j.adapter)
         sel = select(list(jobs.values()), C.ITER_TOKENS, resident, budget, base.shapes, base.n_layers,
                      C.BATCH_FILL)
-        for j in sel:
-            if j.adapter is None and j.done_steps == 0:
-                outbox.put(("running", j.id, None))
-        try:
-            res = engine.iterate(sel)
-        except Exception:
-            tb = traceback.format_exc()
-            for j in sel:  # restart these jobs from scratch; give up only if they keep failing
-                failures[j.id] = failures.get(j.id, 0) + 1
-                fresh = JobRun(j.spec)
-                if failures[j.id] > 3:
-                    jobs.pop(j.id, None)
-                    outbox.put(("failed", j.id, tb[-2000:]))
-                else:
-                    jobs[j.id] = fresh
-                    outbox.put(("progress", j.id, {"done_steps": 0, "loss": None, "error": tb[-500:]}))
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+        if not run(sel):
             continue
-        for j, ok in res:
-            if j.done_steps >= j.total_steps:
-                state = j.adapter.state_for_export()
-                jobs.pop(j.id, None)
-                j.adapter = None
-                threading.Thread(target=export, args=(j.id, state, j.spec, j.last_loss, j.done_steps),
-                                 daemon=True).start()
-            elif ok:
-                outbox.put(("progress", j.id, {"done_steps": j.done_steps, "loss": j.last_loss,
-                                               "remaining_tokens": j.remaining_tokens}))
+        # The fast step has already returned. One short batch step may follow while those fast
+        # jobs still have slack, so the batch backlog moves without stretching the fast step.
+        if (C.BATCH_GAP > 0 and all(j.spec["tier"] == "fast" for j in sel)
+                and fast_has_slack(jobs.values(), time.time(), C.BATCH_SLACK)):
+            resident = sum(adapter_bytes(j.spec, base.shapes, base.n_layers) for j in jobs.values() if j.adapter)
+            batch_only = [j for j in jobs.values() if j.spec["tier"] != "fast"]
+            gap_sel = select(batch_only, C.BATCH_GAP, resident, budget, base.shapes, base.n_layers)
+            if gap_sel:
+                run(gap_sel)
         now = time.time()
         if now - last_stats > 2.0:
             last_stats = now

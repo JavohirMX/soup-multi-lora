@@ -29,7 +29,7 @@ def devices():
 
 
 def main():
-    print(f"SCHED batch_fill={C.BATCH_FILL} iter_tokens={C.ITER_TOKENS}", flush=True)
+    print(f"SCHED batch_fill={C.BATCH_FILL} batch_gap={C.BATCH_GAP} iter_tokens={C.ITER_TOKENS}", flush=True)
     holder = {}
     app = create_app(holder)
 

@@ -118,6 +118,85 @@ print(json.dumps(summary, indent=1)[:8000], flush=True)
 '''
 
 
+GAP = r'''
+import json, signal
+
+ROOT = "/kaggle/working/sweep"
+os.makedirs(ROOT, exist_ok=True)
+
+def wait_down():
+    for _ in range(90):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+            time.sleep(1)
+        except Exception:
+            return
+    raise RuntimeError("previous service is still answering")
+
+def start(gap, log_path):
+    wait_down()
+    env = os.environ.copy()
+    env["SOUP_BATCH_FILL"] = "0"
+    env["SOUP_BATCH_GAP"] = str(gap)
+    env["SOUP_ITER_TOKENS"] = "4096"
+    log = open(log_path, "w")
+    svc = subprocess.Popen("cd /kaggle/working/solution && exec bash run.sh",
+                           shell=True, start_new_session=True, stdout=log, stderr=subprocess.STDOUT, env=env)
+    t0 = time.time()
+    while True:
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+            break
+        except Exception:
+            time.sleep(2)
+            assert time.time() - t0 < 300 and svc.poll() is None, open(log_path).read()[-4000:]
+    print(f"ready gap={gap} after {time.time() - t0:.0f}s", flush=True)
+    return svc, log
+
+def stop(svc, log):
+    os.killpg(svc.pid, signal.SIGTERM)
+    try:
+        svc.wait(timeout=40)
+    except subprocess.TimeoutExpired:
+        os.killpg(svc.pid, signal.SIGKILL)
+        svc.wait(timeout=20)
+    log.close()
+    time.sleep(2)
+
+def scenario_metrics(drive_json):
+    d = json.load(open(drive_json))
+    out = {}
+    for name in ("steady", "tiny"):
+        m = d["scenarios"][name]["metrics"]
+        out[name] = {"n": m["n_jobs"], "in_sla": m["in_sla"], "makespan_s": m["makespan_s"],
+                     "ratio": m["ratio_vs_reference"], "p95": m["fast_slowdown_p95"],
+                     "batch_wait_s": m["batch_max_wait_s"]}
+    return out
+
+def drive(gap, repeat):
+    name = f"gap-{gap}-{repeat}"
+    run = os.path.join(ROOT, name)
+    os.makedirs(os.path.join(run, "drive"), exist_ok=True)
+    svc, log = start(gap, os.path.join(run, "solution.log"))
+    row = {"name": name, "gap": gap, "repeat": repeat, "fill": 0, "iter_tokens": 4096}
+    try:
+        subprocess.run("python stand_drive.py --reference reference.json --out " + os.path.join(run, "drive")
+                       + " --scenarios steady,tiny", cwd=KIT, shell=True, check=True)
+        row.update(scenario_metrics(os.path.join(run, "drive", "drive.json")))
+    except Exception as e:
+        row["error"] = str(e)[-500:]
+    finally:
+        stop(svc, log)
+        subprocess.run("rm -rf " + os.path.join(run, "drive", "adapters") + " /tmp/soup-adapters", shell=True)
+    print(json.dumps(row), flush=True)
+    return row
+
+runs = [drive(gap, repeat) for gap in (0, 512, 1024) for repeat in (1, 2)]
+json.dump({"runs": runs}, open(os.path.join(ROOT, "sweep.json"), "w"), indent=1)
+print(json.dumps({"runs": runs}, indent=1)[:8000], flush=True)
+'''
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
@@ -130,6 +209,7 @@ def main():
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--bench-sections", default="latency,shared,mb,quality")
     ap.add_argument("--sweep", action="store_true", help="dev only: four batch fills, then the best at a shorter iteration")
+    ap.add_argument("--gap", action="store_true", help="dev only: batch gap 0, 512, and 1024, each driven twice")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -184,6 +264,17 @@ display(Markdown(open("/kaggle/working/stand-out/score.md").read()))
 import json
 print(json.load(open("/kaggle/working/stand-out/drive/score.json")))
 """),
+        ]
+    elif a.gap:
+        cells += [
+            md("""
+# Batch-gap sweep
+
+The fast step finishes on its own. `SOUP_BATCH_GAP` is one later batch iteration (0, 512, 1024),
+skipped when any waiting fast job has 45 s or less until its deadline. Each setting is driven twice.
+Steady and Tiny only. `SOUP_BATCH_FILL` stays 0.
+"""),
+            code(GAP),
         ]
     elif a.sweep:
         cells += [

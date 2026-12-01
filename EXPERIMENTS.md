@@ -1,27 +1,73 @@
 # Experiments
 
-The locked submission is notebook version 5, score 1.821, commit `b06c825`. Nothing in these runs changes the trainer, the loss, or the fp16 path. `WRITEUP.md` stays as it is until a full four-scenario score exists.
+Lab notebook for the dev runs. Each section says what changed, why, the numbers, and the decision. Later runs append a section. [`WRITEUP.md`](WRITEUP.md) is the page pasted on the competition site and stays on the locked 1.821 run until a full four-scenario score exists.
 
-## Why this sweep
+The trainer, the loss, and the fp16 path have not changed since version 5. Every experiment below is the scheduler only, on the dev notebook. The submission notebook has not been pushed again.
 
-The Steady and Tiny tail is about 27 seconds after the last arrival. Both GPUs were still busy then: they finished 5.0 seconds apart on Steady and 0.5 seconds apart on Tiny. Batch jobs were already waiting on a GPU when a fast job arrived there (11 on Steady, 25 on Tiny), and the scheduler then ignored them for the whole iteration. Tokens per second did not move as more adapters shared a step (about 2,968 down to 2,497), so this sweep changes only how much batch work may share a fast step.
+## 1. Locked score
 
-`SOUP_BATCH_FILL` is how many batch tokens may join an iteration that already has a fast job. `0` is the current behavior. The fifth drive repeats the best of the four fills with the iteration cut from 4096 tokens to 2048, so a shared step returns sooner.
+Notebook `javohirmx/soup-multi-lora-service` version 5, solution commit `b06c825`. Open seed, 2× T4. Score **1.821**. API, quality, and isolation passed. 186/186 jobs on time. Tie-break mean fast p95 is 0.694.
 
-## Results
+| scenario | on time | ratio | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 1.575 | 0.52 / 0.74 | 32 s | −0.0027 / 0.013 |
+| Burst | 56/56 | 2.964 | 0.53 / 0.58 | 296 s | +0.0002 / 0.017 |
+| Mixed | 30/30 | 1.208 | 0.64 / 0.70 | 111 s | +0.0002 / 0.045 |
+| Tiny | 60/60 | 1.952 | 0.69 / 0.76 | 70 s | +0.0014 / 0.070 |
 
-Blank until the dev sweep returns. Geo is the geometric mean of the Steady and Tiny ratios. The control to beat is 1.753, with both fast p95 values at or below 0.90.
+Worst adapter is `ti-59` at +0.070, under the 0.10 cap. Mixed ends about 14 s after its last arrival, so that scenario has almost no room left.
 
-| run | fill | iter | steady ratio | steady p95 | steady makespan | tiny ratio | tiny p95 | tiny makespan | geo | in SLA |
+**Decision.** Leave version 5 as the judged run. Do not change the optimizer, the loss, or fp16. Further tries go through `soup-multi-lora-dev` only, and a new service notebook is pushed only if a full four-scenario score beats 1.821 with every job still on time.
+
+## 2. Tail diagnosis
+
+Dev notebook at commit `aaaf3d8`. Logging only: which GPU each job was placed on, and when it finished. Bench sections `latency` and `shared`. Drive Steady and Tiny, then quality. No isolation.
+
+Both GPUs were busy at the end. Steady last arrival 222.5 s, makespan 250.3 s, GPU finish gap 5.0 s. Tiny last arrival 156.2 s, makespan 183.2 s, GPU finish gap 0.5 s. The clock after the last fast job was batch work: 14 s on Steady, 17 s on Tiny. 11 Steady batch jobs and 25 Tiny batch jobs were already waiting on a GPU when a fast job arrived there, and the scheduler then ignored them for the whole iteration.
+
+Tokens per second did not move with more adapters in one step: about 2,968 at 1 adapter down to 2,497 at 24. A single small step is about 840 tokens/s. A packed step is about 3,000.
+
+Ratios on that run: Steady 1.579 (p95 0.72), Tiny 1.947 (p95 0.76). Quality passed on those two. Steady mean/max loss shift −0.0027 / 0.014, Tiny +0.0014 / 0.070.
+
+**Decision.** Do not move jobs between GPUs, and do not write a new kernel. The leftover is batch work that was not allowed to run while a fast job was waiting. Next try: let a capped amount of batch work share the fast step.
+
+## 3. Batch fill sweep
+
+Dev notebook version 5, commit `6d4e92a`. `SOUP_BATCH_FILL` is how many batch tokens may join an iteration that already has a fast job. Fast jobs are still packed first. A batch step that does not fit the cap is skipped. Settings: fill 0, 1024, 2048, 4096 at iteration 4096, then the best fill under the p95 gate at iteration 2048. Steady and Tiny only. Files: `local/sweep-fill/`.
+
+Every run finished 40/40 and 60/60 on time. Geo is the geometric mean of the two ratios.
+
+| run | fill | iter | steady ratio | steady p95 | steady makespan | tiny ratio | tiny p95 | tiny makespan | geo | batch wait steady / tiny |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| fill-0 | 0 | 4096 |  |  |  |  |  |  |  |  |
-| fill-1024 | 1024 | 4096 |  |  |  |  |  |  |  |  |
-| fill-2048 | 2048 | 4096 |  |  |  |  |  |  |  |  |
-| fill-4096 | 4096 | 4096 |  |  |  |  |  |  |  |  |
-| best fill, shorter iteration |  | 2048 |  |  |  |  |  |  |  |  |
+| fill-0 | 0 | 4096 | 1.609 | 0.65 | 245.7 s | 1.932 | 0.72 | 184.6 s | 1.763 | 32 / 75 s |
+| fill-1024 | 1024 | 4096 | 1.610 | 0.84 | 245.7 s | 1.977 | 2.50 | 180.4 s | 1.784 | 30 / 48 s |
+| fill-2048 | 2048 | 4096 | 1.609 | 0.98 | 245.8 s | 2.032 | 3.18 | 175.5 s | 1.808 | 28 / 52 s |
+| fill-4096 | 4096 | 4096 | 1.609 | 2.02 | 245.7 s | 2.023 | 3.14 | 176.3 s | 1.804 | 29 / 48 s |
+| fill-0, shorter iteration | 0 | 2048 | 1.613 | 0.68 | 245.1 s | 1.860 | 0.86 | 191.8 s | 1.732 | 26 / 107 s |
 
-Winner:
+The fifth drive was fill 0 at iteration 2048. Every non-zero fill failed the gate (both fast p95 values at or below 0.90), so the shorter iteration was never tried together with a fill.
 
-Quality (Steady / Tiny):
+The no-fill setting was driven once more for quality. Steady stayed at 245.6 s (1.610×, p95 0.65). Tiny landed at **196.1 s (1.819×)**, against 184.6 s the first time. Quality on that re-drive passed for the two scenarios that ran: Steady mean/max −0.0026 / 0.013, Tiny +0.0015 / 0.069. The overall quality flag is false only because Burst and Mixed were not in the drive.
 
-Promoted: no
+**What it means.** Steady's makespan does not care about the fill. The job that arrives at the end still sets that clock. Tiny's batch wait drops when batch work shares the step, and the makespan ticks down with it, but the same no-fill run repeated 12 s slower, so the 9 s Tiny gain at fill 2048 is inside the noise. Fast p95 is not noise: Tiny goes from 0.72 to 2.50 as soon as 1024 batch tokens share the step. A slowdown past 3× baseline misses the deadline on larger fast jobs and would zero the score. Tiny still passed only because its deadline floor is 60 s. Shortening the iteration with no batch work made Tiny worse.
+
+Packing batch rows into the fast iteration is why p95 died. A fast step cannot finish until that whole iteration returns.
+
+**Decision.** Do not promote. Version 5 stays the judged run. Next try: run the fast step alone so it can finish, then one separate short batch step, and only while every waiting fast job still has more than 45 s until its deadline.
+
+## 4. Batch gap
+
+Not run yet. `SOUP_BATCH_FILL` stays 0. `SOUP_BATCH_GAP` is the token cap of one batch iteration that runs after a fast iteration has already returned. It is skipped when any fast job still on that GPU has 45 s or less until its deadline. Each setting is driven twice, because Tiny moved 12 s between two identical runs.
+
+| run | gap | repeat | steady ratio | steady p95 | steady makespan | tiny ratio | tiny p95 | tiny makespan | in SLA |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gap-0 | 0 | 1 |  |  |  |  |  |  |  |
+| gap-0 | 0 | 2 |  |  |  |  |  |  |  |
+| gap-512 | 512 | 1 |  |  |  |  |  |  |  |
+| gap-512 | 512 | 2 |  |  |  |  |  |  |  |
+| gap-1024 | 1024 | 1 |  |  |  |  |  |  |  |
+| gap-1024 | 1024 | 2 |  |  |  |  |  |  |  |
+
+A gap is worth a four-scenario run only if its worse Tiny makespan beats the worse control by more than 8 s, Steady is not more than 3 s slower, both repeats are fully in SLA, and both fast p95 values stay at or below 0.90.
+
+**Decision.** Pending.
