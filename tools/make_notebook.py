@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--scenarios", default="steady,burst,hetero,tiny")
     ap.add_argument("--iso", action="store_true")
     ap.add_argument("--bench", action="store_true")
+    ap.add_argument("--bench-sections", default="latency,shared,mb,quality")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -87,9 +88,9 @@ print(json.load(open("/kaggle/working/stand-out/drive/score.json")))
         ]
     else:
         if a.bench:
-            cells.append(code("""
-!cd /kaggle/working/src && python tools/bench.py --sections latency,shared,mb,quality --quality-jobs 8 2>&1 | tee /kaggle/working/bench.log
-!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=2)[:4000])"
+            cells.append(code(f"""
+!cd /kaggle/working/src && python tools/bench.py --sections {a.bench_sections} 2>&1 | tee /kaggle/working/bench.log
+!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=2)[:6000])"
 """))
         cells.append(code(f"""
 OUT = "/kaggle/working/stand-out"
@@ -129,8 +130,14 @@ os.killpg(svc.pid, signal.SIGTERM); time.sleep(8)
 !cd {KIT} && python stand_score.py --drive {OUT}/drive --isolation {OUT}/iso 2>&1 | tee {OUT}/score.md
 """))
         cells.append(code("""
+# adapters are large; drive.json, quality.json and solution.log stay for the tail diagnosis
 !rm -rf {OUT}/drive/adapters {OUT}/iso/adapters
-!tail -n 80 {OUT}/solution.log
+print("--- steady/tiny quality ---")
+import json
+q = json.load(open(OUT + "/drive/quality.json"))
+print({n: q["by_scenario"].get(n) for n in ("steady", "tiny")})
+print("--- job placement ---")
+!grep '^JOB ' {OUT}/solution.log
 """))
 
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python",

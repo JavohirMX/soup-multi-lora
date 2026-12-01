@@ -78,7 +78,7 @@ def validate(body):
 
 class JobState:
     __slots__ = ("id", "token", "tier", "status", "done_steps", "total_steps", "loss", "done_at", "path", "worker",
-                 "spec", "arrival", "deadline", "remaining_tokens", "submitted_at", "started_at")
+                 "spec", "arrival", "deadline", "remaining_tokens", "token_count", "submitted_at", "started_at")
 
     def __init__(self, jid, token, v, arrival):
         self.id, self.token, self.tier = jid, token, v["tier"]
@@ -87,6 +87,7 @@ class JobState:
         self.total_steps = math.ceil(n / v["batch_size"]) * v["epochs"]
         self.worker, self.spec, self.arrival = None, None, arrival
         self.remaining_tokens = 0
+        self.token_count = 0
         self.submitted_at = self.started_at = None
         self.deadline = arrival + C.BATCH_WINDOW
 
@@ -169,6 +170,8 @@ class Service:
                     s.remaining_tokens = 0
                     s.spec = None
                     self.counters["done"] += 1
+                    print(f"JOB done {s.id} gpu={s.worker} tier={s.tier} tokens={s.token_count} steps={s.done_steps}",
+                          flush=True)
                 elif kind == "failed":
                     s.status = "failed"
                     s.spec = None
@@ -203,8 +206,9 @@ class Service:
                     "batch_size": v["batch_size"], "seed": v["seed"], "rows": rows}
             with self.lock:
                 i = self._place(s.tier)
-                s.worker, s.spec, s.remaining_tokens = i, spec, tokens
+                s.worker, s.spec, s.remaining_tokens, s.token_count = i, spec, tokens, tokens
                 s.submitted_at = time.time()
+            print(f"JOB place {s.id} gpu={i} tier={s.tier} tokens={tokens} steps={s.total_steps}", flush=True)
             self.inboxes[i].put(("job", spec))
         except Exception:
             with self.lock:
