@@ -1,0 +1,25 @@
+[project]
+name = "soup-multi-lora"
+version = "0.1.0"
+description = "Multi-LoRA fine-tuning service on one frozen Qwen3-0.6B (Soup backend track)"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "torch>=2.6",
+    "transformers>=5.16.1,<6",
+    "peft>=0.20,<1",
+    "safetensors",
+    "fastapi",
+    "uvicorn",
+    "soup-cli==0.78.0",
+    "huggingface_hub",
+]
+
+[dependency-groups]
+dev = ["pytest", "httpx"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["solution"]

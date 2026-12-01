@@ -1,0 +1,27 @@
+import os
+
+
+def _f(name, default):
+    return type(default)(os.environ.get(name, default))
+
+
+MODEL_ID = os.environ.get("SOUP_MODEL", "Qwen/Qwen3-0.6B")
+HOST = os.environ.get("SOUP_HOST", "127.0.0.1")
+PORT = _f("SOUP_PORT", 8000)
+ADAPTER_DIR = os.environ.get("SOUP_ADAPTER_DIR", "/tmp/soup-adapters")
+
+# engine
+MB_TOKENS = _f("SOUP_MB_TOKENS", 6144)        # real tokens per forward/backward micro-batch
+MB_PAD = _f("SOUP_MB_PAD", 8192)              # rows x longest row per micro-batch (attention padding)
+ITER_TOKENS = _f("SOUP_ITER_TOKENS", 16384)   # tokens of all steps trained together in one iteration
+CE_CHUNK = _f("SOUP_CE_CHUNK", 1024)          # answer tokens per lm_head chunk
+GRAD_CKPT = _f("SOUP_GRAD_CKPT", 0)
+ADAPTER_MEM_GB = _f("SOUP_ADAPTER_MEM_GB", 6.0)  # resident adapter weights + grads + Adam states per GPU
+N_WORKERS = _f("SOUP_WORKERS", 0)             # 0: one per visible GPU
+
+BATCH_WINDOW = 360.0
+FAST_MIN = 60.0
+
+
+def engine_kwargs():
+    return {"mb_tokens": MB_TOKENS, "mb_pad": MB_PAD, "ce_chunk": CE_CHUNK, "grad_ckpt": bool(GRAD_CKPT)}
