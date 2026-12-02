@@ -96,3 +96,15 @@ def test_loss_scale_growth_interval(env):
     ad.loss_scale = INIT_SCALE / 2
     ad.clean_steps = GROWTH_INTERVAL - 1
     assert ad.clean_steps < GROWTH_INTERVAL
+
+
+def test_len_jitter_step_coverage(env, monkeypatch):
+    _, _, _, fmt = env
+    s = spec(fmt, "lj", 13, ["q_proj"], bs=3)
+    s["epochs"] = 2
+    monkeypatch.setenv("SOUP_LEN_JITTER", "0.15")
+    jr = JobRun(s)
+    assert jr.total_steps == 6
+    n = len(s["rows"])
+    assert sorted(jr.steps[0] + jr.steps[1] + jr.steps[2]) == list(range(n))
+    assert sorted(jr.steps[3] + jr.steps[4] + jr.steps[5]) == list(range(n))

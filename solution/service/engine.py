@@ -184,11 +184,18 @@ class JobRun:
         self.lens = [len(ids) for ids, _ in self.rows]
         n, bs = len(self.rows), spec["batch_size"]
         rng = random.Random(spec["seed"])
+        len_jitter = float(os.environ.get("SOUP_LEN_JITTER", "-1.0"))
         self.steps = []
         for _ in range(spec["epochs"]):
             perm = list(range(n))
             rng.shuffle(perm)
-            self.steps += [perm[k:k + bs] for k in range(0, n, bs)]
+            if len_jitter >= 0.0:
+                perm.sort(key=lambda i: self.lens[i] * (1.0 + rng.uniform(-len_jitter, len_jitter)))
+                ep_steps = [perm[k:k + bs] for k in range(0, n, bs)]
+                rng.shuffle(ep_steps)
+                self.steps += ep_steps
+            else:
+                self.steps += [perm[k:k + bs] for k in range(0, n, bs)]
         self.total_steps = len(self.steps)
         self.done_steps = 0
         self.adapter: Adapter | None = None

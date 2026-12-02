@@ -205,10 +205,14 @@ from tools.sweep_pick import pick
 ROOT = "/kaggle/working/sweep"
 os.makedirs(ROOT, exist_ok=True)
 bench = json.load(open("/kaggle/working/bench.json"))
-safe_mbs = [r["mb_tokens"] for r in bench.get("mb", []) if not r.get("error") and r.get("oom", 1) == 0]
-best_mb = max(safe_mbs) if safe_mbs else 4096
-split_safe = bool(bench.get("compile_stress", {}).get("split_safe", False))
-print(f"Bench resolved: best_mb={best_mb}, split_safe={split_safe}", flush=True)
+tiny_lora = [r for r in bench.get("tiny_lora", []) if "tok_per_s" in r]
+best_tl = max(tiny_lora, key=lambda r: r["tok_per_s"]) if tiny_lora else {"bmm_min": 4, "tile_max": 128}
+best_bmm_min = best_tl["bmm_min"]
+best_tile_max = best_tl["tile_max"]
+pack_ab = {r["mode"]: r for r in bench.get("pack_ab", []) if "mean_delta" in r}
+lj = pack_ab.get("len_jitter_0.15", {})
+pack_safe = bool(lj) and lj.get("mean_delta", 1.0) <= 0.004 and lj.get("max_delta", 1.0) <= 0.08
+print(f"Bench resolved: bmm_min={best_bmm_min}, tile_max={best_tile_max}, pack_safe={pack_safe} ({lj})", flush=True)
 
 def wait_down():
     for _ in range(90):
@@ -226,8 +230,10 @@ def start(cfg, log_path):
     env["SOUP_MB_PAD"] = str(max(8192, cfg["mb"] * 2))
     env["SOUP_ITER_TOKENS"] = str(cfg["iter"])
     env["SOUP_CE_CHUNK"] = str(cfg["ce"])
-    env["SOUP_FAST_FILL_TO"] = str(cfg["fast_fill_to"])
-    env["SOUP_SINGLE_COMPILE"] = str(cfg["single_compile"])
+    env["SOUP_LRSF_SLACK"] = str(cfg["lrsf_slack"])
+    env["SOUP_LEN_JITTER"] = str(cfg["len_jitter"])
+    env["SOUP_LORA_BMM_MIN"] = str(cfg["bmm_min"])
+    env["SOUP_LORA_TILE_MAX"] = str(cfg["tile_max"])
     env["SOUP_BATCH_FILL"] = "0"
     env["SOUP_BATCH_GAP"] = "0"
     log = open(log_path, "w")
@@ -283,17 +289,20 @@ def drive(cfg):
     print(json.dumps(row), flush=True)
     return row
 
-cfgs = [{"name": "cfg-a-4096", "mb": 4096, "iter": 4096, "ce": 256, "fast_fill_to": 0, "single_compile": 0}]
-if best_mb > 4096 or split_safe:
-    cfgs.append({"name": f"cfg-b-{best_mb}", "mb": best_mb, "iter": best_mb, "ce": 256,
-                 "fast_fill_to": 0, "single_compile": int(split_safe)})
-cfgs.append({"name": f"cfg-c-topup-{best_mb}", "mb": best_mb, "iter": best_mb, "ce": 256,
-             "fast_fill_to": 384, "single_compile": int(split_safe)})
+cfgs = [
+    {"name": "cfg-triton-4096", "mb": 4096, "iter": 4096, "ce": 1024, "lrsf_slack": 120.0,
+     "len_jitter": -1.0, "bmm_min": best_bmm_min, "tile_max": best_tile_max},
+    {"name": "cfg-edf-2560", "mb": 4096, "iter": 2560, "ce": 1024, "lrsf_slack": 9999.0,
+     "len_jitter": -1.0, "bmm_min": best_bmm_min, "tile_max": best_tile_max},
+    {"name": "cfg-lenpack-edf" if pack_safe else "cfg-edf-4096", "mb": 4096,
+     "iter": 2560 if pack_safe else 4096, "ce": 1024, "lrsf_slack": 9999.0,
+     "len_jitter": 0.15 if pack_safe else -1.0, "bmm_min": best_bmm_min, "tile_max": best_tile_max},
+]
 
 runs = [drive(c) for c in cfgs]
 winner = pick(runs, p95=0.85)
 print("WINNER:", winner["name"], "geo:", round((winner["steady"]["ratio"] * winner["tiny"]["ratio"]) ** 0.5, 4), flush=True)
-json.dump({"best_mb": best_mb, "split_safe": split_safe, "runs": runs, "winner": winner},
+json.dump({"best_bmm_min": best_bmm_min, "best_tile_max": best_tile_max, "pack_safe": pack_safe, "runs": runs, "winner": winner},
           open(os.path.join(ROOT, "suite.json"), "w"), indent=1)
 
 # Run full 4-scenario + quality + isolation stand on the winner
@@ -302,8 +311,10 @@ w_env["SOUP_MB_TOKENS"] = str(winner["mb"])
 w_env["SOUP_MB_PAD"] = str(max(8192, winner["mb"] * 2))
 w_env["SOUP_ITER_TOKENS"] = str(winner["iter"])
 w_env["SOUP_CE_CHUNK"] = str(winner["ce"])
-w_env["SOUP_FAST_FILL_TO"] = str(winner["fast_fill_to"])
-w_env["SOUP_SINGLE_COMPILE"] = str(winner["single_compile"])
+w_env["SOUP_LRSF_SLACK"] = str(winner["lrsf_slack"])
+w_env["SOUP_LEN_JITTER"] = str(winner["len_jitter"])
+w_env["SOUP_LORA_BMM_MIN"] = str(winner["bmm_min"])
+w_env["SOUP_LORA_TILE_MAX"] = str(winner["tile_max"])
 w_env["SOUP_BATCH_FILL"] = "0"
 w_env["SOUP_BATCH_GAP"] = "0"
 subprocess.run(f"bash {KIT}/run_stand.sh /kaggle/working/solution /kaggle/working/stand-out",
@@ -444,7 +455,7 @@ The winner is driven once more for quality. Steady and Tiny only.
 3. Runs the full 4-scenario + quality + isolation stand on the `Steady x Tiny` winner.
 """),
             code("""
-!cd /kaggle/working/src && python tools/bench.py --sections latency,mb,compile_stress --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log
+!cd /kaggle/working/src && python tools/bench.py --sections pack_ab,tiny_lora --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log
 !python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=1)[:8000])"
 """),
             code(EXP_SUITE),

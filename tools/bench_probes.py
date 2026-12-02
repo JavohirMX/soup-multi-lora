@@ -616,11 +616,12 @@ def _length_grouped_steps(rows: list, bs: int, epochs: int, seed: int, jitter: f
 
 def sec_pack_ab(base: Base, out: dict, kit: str):
     """Compare random step grouping vs length-grouped shuffled steps on padding, speed, and quality."""
-    import sys
-    sys.path.insert(0, kit)
     import io
     import json
+    import multiprocessing
+    import sys
     import tarfile
+    sys.path.insert(0, kit)
     import soup_ref as S
     from transformers import AutoTokenizer
     from service.export import build_tar
@@ -635,6 +636,8 @@ def sec_pack_ab(base: Base, out: dict, kit: str):
     for name in ("steady", "tiny", "hetero", "burst"):
         pick += sc[name][:3]
 
+    eval_dev = 1 if torch.cuda.device_count() > 1 else (base.device.index or 0)
+    mp_ctx = multiprocessing.get_context("spawn")
     results = []
     for mode, jitter in (("random", -1.0), ("len_jitter_0.15", 0.15), ("len_exact_0.0", 0.0)):
         runs = []
@@ -648,7 +651,6 @@ def sec_pack_ab(base: Base, out: dict, kit: str):
             jr.total_steps = len(jr.steps)
             runs.append(jr)
 
-        # Measure real tokens vs padded [B, L] inside batches
         bl_tot = t_tot = 0
         for jr in runs:
             for st in jr.steps:
@@ -656,7 +658,7 @@ def sec_pack_ab(base: Base, out: dict, kit: str):
                 bl_tot += len(ls) * max(ls)
                 t_tot += sum(ls)
 
-        eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=256)
+        eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
         _sync()
         t0 = time.time()
         while any(r.done_steps < r.total_steps for r in runs):
@@ -688,7 +690,9 @@ def sec_pack_ab(base: Base, out: dict, kit: str):
         items = [{"key": j["job_id"], "dir": f"/kaggle/working/pack_ab/{mode}/{j['job_id']}",
                   "val": j["val"], "max_len": j["train"]["max_len"]} for j in pick]
         ev_path = f"/kaggle/working/pack_ab/{mode}_eval.json"
-        S.eval_worker(base.device.index or 0, items, path, ev_path)
+        p = mp_ctx.Process(target=S.eval_worker, args=(eval_dev, items, path, ev_path))
+        p.start()
+        p.join()
         ev = json.load(open(ev_path))
         deltas = []
         for j in pick:
@@ -707,3 +711,36 @@ def sec_pack_ab(base: Base, out: dict, kit: str):
         print("pack_ab", rec, flush=True)
         results.append(rec)
     out["pack_ab"] = results
+
+
+def sec_tiny_lora(base: Base, out: dict, synth_job):
+    """Compare _TileGroup vs direct F.linear on Tiny N=8 bs=1..2 steps."""
+    import service.model as M
+    orig_min, orig_tile = M.LORA_BMM_MIN, M.LORA_TILE_MAX
+    results = []
+    try:
+        for bmm_min, tile_max in ((4, 128), (4, 64), (99, 128)):
+            M.LORA_BMM_MIN = bmm_min
+            M.LORA_TILE_MAX = tile_max
+            eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+            jobs = [synth_job(f"t{i}", 64, 1 if i % 2 == 0 else 2, 60, 256, r=8 if i % 2 else 16,
+                              targets=list(TARGETS), seed=i) for i in range(8)]
+            for _ in range(2):
+                eng.iterate(jobs)
+            _sync()
+            t0 = time.perf_counter()
+            tok = 0
+            for _ in range(8):
+                tok += sum(j.next_step_tokens() for j in jobs)
+                eng.iterate(jobs)
+            _sync()
+            dt = time.perf_counter() - t0
+            rec = {"bmm_min": bmm_min, "tile_max": tile_max, "iter_ms": round(dt / 8 * 1000, 1),
+                   "tok_per_s": round(tok / dt)}
+            print("tiny_lora", rec, flush=True)
+            results.append(rec)
+            del jobs, eng
+            torch.cuda.empty_cache()
+    finally:
+        M.LORA_BMM_MIN, M.LORA_TILE_MAX = orig_min, orig_tile
+    out["tiny_lora"] = results

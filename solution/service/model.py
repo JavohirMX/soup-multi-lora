@@ -55,19 +55,48 @@ def _silu_mul_impl(gu: torch.Tensor) -> torch.Tensor:
     return F.silu(g) * u
 
 
-def _probe_gqa_efficient(device: torch.device, dtype: torch.dtype, n_heads: int, n_kv: int, head_dim: int) -> bool:
-    if device.type != "cuda" or os.environ.get("SOUP_ENABLE_GQA", "1") == "0":
-        return False
-    try:
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-        q = torch.empty((1, n_heads, 8, head_dim), device=device, dtype=dtype)
-        k = torch.empty((1, n_kv, 8, head_dim), device=device, dtype=dtype)
-        v = torch.empty((1, n_kv, 8, head_dim), device=device, dtype=dtype)
-        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-            F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
-        return True
-    except Exception:
-        return False
+try:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _ce_fwd_lse_kernel(lg_ptr, tgt_ptr, out_ptr, lse_ptr, stride_m, V, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        base = lg_ptr + row * stride_m
+        m_val = -float("inf")
+        s_val = 0.0
+        for off in range(0, V, BLOCK):
+            cols = off + tl.arange(0, BLOCK)
+            mask = cols < V
+            x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32)
+            b_max = tl.max(x, axis=0)
+            new_m = tl.maximum(m_val, b_max)
+            s_val = s_val * tl.exp(m_val - new_m) + tl.sum(tl.where(mask, tl.exp(x - new_m), 0.0), axis=0)
+            m_val = new_m
+        lse = m_val + tl.log(s_val)
+        t_idx = tl.load(tgt_ptr + row)
+        t_val = tl.load(base + t_idx).to(tl.float32)
+        tl.store(lse_ptr + row, lse)
+        tl.store(out_ptr + row, lse - t_val)
+
+    @triton.jit
+    def _ce_bwd_inplace_kernel(lg_ptr, tgt_ptr, lse_ptr, g_ptr, stride_m, V, BLOCK: tl.constexpr):
+        row = tl.program_id(0)
+        base = lg_ptr + row * stride_m
+        lse = tl.load(lse_ptr + row)
+        t_idx = tl.load(tgt_ptr + row)
+        g = tl.load(g_ptr + row)
+        for off in range(0, V, BLOCK):
+            cols = off + tl.arange(0, BLOCK)
+            mask = cols < V
+            x = tl.load(base + cols, mask=mask, other=0.0).to(tl.float32)
+            p = tl.exp(x - lse)
+            p = tl.where(cols == t_idx, p - 1.0, p) * g
+            tl.store(base + cols, p.to(tl.float16), mask=mask)
+
+    _HAS_TRITON = True
+except Exception:
+    _HAS_TRITON = False
 
 
 class Base:
@@ -124,7 +153,7 @@ class Base:
         emb = torch.cat([f, f], dim=-1)
         self.cos = emb.cos().to(device=device, dtype=dtype)
         self.sin = emb.sin().to(device=device, dtype=dtype)
-        self.use_gqa = _probe_gqa_efficient(device, dtype, self.n_heads, self.n_kv, self.head_dim)
+        self.use_gqa = False
 
 
 class _TileGroup:
@@ -272,8 +301,37 @@ class ChunkedCE(torch.autograd.Function):
         return gh, None, None, None
 
 
+class TritonChunkedCE(torch.autograd.Function):
+    """Per-token cross entropy computing logsumexp/softmax in Triton directly on fp16 logits."""
+
+    @staticmethod
+    def forward(ctx, h, W, tgt, chunk):
+        n, V = h.shape[0], W.shape[0]
+        out = torch.empty(n, dtype=torch.float32, device=h.device)
+        lse = torch.empty(n, dtype=torch.float32, device=h.device)
+        for s in range(0, n, chunk):
+            e = min(s + chunk, n)
+            lg = h[s:e] @ W.t()
+            _ce_fwd_lse_kernel[(e - s,)](lg, tgt[s:e], out[s:e], lse[s:e], lg.stride(0), V, BLOCK=4096)
+        ctx.save_for_backward(h, W, tgt, lse)
+        ctx.chunk = chunk
+        return out
+
+    @staticmethod
+    def backward(ctx, g):
+        h, W, tgt, lse = ctx.saved_tensors
+        n, V = h.shape[0], W.shape[0]
+        gh = torch.empty_like(h)
+        for s in range(0, n, ctx.chunk):
+            e = min(s + ctx.chunk, n)
+            lg = h[s:e] @ W.t()
+            _ce_bwd_inplace_kernel[(e - s,)](lg, tgt[s:e], lse[s:e], g[s:e], lg.stride(0), V, BLOCK=4096)
+            gh[s:e] = lg @ W
+        return gh, None, None, None
+
+
 class Forward:
-    def __init__(self, base: Base, ce_chunk=256, grad_ckpt=False):
+    def __init__(self, base: Base, ce_chunk=1024, grad_ckpt=False):
         self.m, self.ce_chunk, self.grad_ckpt = base, ce_chunk, grad_ckpt
         use_compile = (not grad_ckpt) and base.device.type == "cuda" and os.environ.get("SOUP_COMPILE", "1") != "0"
         if use_compile:
@@ -382,6 +440,35 @@ class Forward:
             k = gq.unpack_add(k, torch.bmm(hk, Bk).view(km, m.kv_dim))
             v = gq.unpack_add(v, torch.bmm(hv, Bv).view(km, m.kv_dim))
             return q, k, v
+        aq, ak, av = bt.target_segs["q_proj"], bt.target_segs["k_proj"], bt.target_segs["v_proj"]
+        if (gq is None and gk is None and gv is None and 1 <= len(aq) <= 3
+                and len(aq) == len(ak) == len(av)
+                and all(q_[2] is k_[2] is v_[2] and q_[0] == k_[0] == v_[0] and q_[1] == k_[1] == v_[1]
+                        for q_, k_, v_ in zip(aq, ak, av))):
+            dq_p, dk_p, dv_p = [], [], []
+            pos = 0
+            for s, e, a in aq:
+                if s > pos:
+                    dq_p.append(x.new_zeros(s - pos, m.q_dim))
+                    dk_p.append(x.new_zeros(s - pos, m.kv_dim))
+                    dv_p.append(x.new_zeros(s - pos, m.kv_dim))
+                aw_q, bw_q = a.half_weights(li, "q_proj")
+                aw_k, bw_k = a.half_weights(li, "k_proj")
+                aw_v, bw_v = a.half_weights(li, "v_proj")
+                xs = x if (s == 0 and e == bt.T) else x[s:e]
+                hq, hk, hv = F.linear(xs, torch.cat([aw_q, aw_k, aw_v], dim=0)).split(a.r, dim=-1)
+                dq_p.append(F.linear(hq, bw_q))
+                dk_p.append(F.linear(hk, bw_k))
+                dv_p.append(F.linear(hv, bw_v))
+                pos = e
+            if pos < bt.T:
+                dq_p.append(x.new_zeros(bt.T - pos, m.q_dim))
+                dk_p.append(x.new_zeros(bt.T - pos, m.kv_dim))
+                dv_p.append(x.new_zeros(bt.T - pos, m.kv_dim))
+            dq = dq_p[0] if len(dq_p) == 1 else torch.cat(dq_p, dim=0)
+            dk = dk_p[0] if len(dk_p) == 1 else torch.cat(dk_p, dim=0)
+            dv = dv_p[0] if len(dv_p) == 1 else torch.cat(dv_p, dim=0)
+            return q + dq, k + dk, v + dv
         x_tile_cache = {}
         dq = self._lora_delta(x, li, "q_proj", bt, x_tile_cache)
         dk = self._lora_delta(x, li, "k_proj", bt, x_tile_cache)
@@ -408,6 +495,30 @@ class Forward:
             g = gg.unpack_add(g, torch.bmm(hg, Bg).view(km, g.shape[-1]))
             u = gg.unpack_add(u, torch.bmm(hu, Bu).view(km, u.shape[-1]))
             return torch.cat([g, u], dim=-1)
+        ag, au = bt.target_segs["gate_proj"], bt.target_segs["up_proj"]
+        if (gg is None and gu_grp is None and 1 <= len(ag) <= 3 and len(ag) == len(au)
+                and all(g_[2] is u_[2] and g_[0] == u_[0] and g_[1] == u_[1] for g_, u_ in zip(ag, au))):
+            g, u = gu.chunk(2, dim=-1)
+            dg_p, du_p = [], []
+            pos = 0
+            out_dim = g.shape[-1]
+            for s, e, a in ag:
+                if s > pos:
+                    dg_p.append(x.new_zeros(s - pos, out_dim))
+                    du_p.append(x.new_zeros(s - pos, out_dim))
+                aw_g, bw_g = a.half_weights(li, "gate_proj")
+                aw_u, bw_u = a.half_weights(li, "up_proj")
+                xs = x if (s == 0 and e == bt.T) else x[s:e]
+                hg, hu = F.linear(xs, torch.cat([aw_g, aw_u], dim=0)).split(a.r, dim=-1)
+                dg_p.append(F.linear(hg, bw_g))
+                du_p.append(F.linear(hu, bw_u))
+                pos = e
+            if pos < bt.T:
+                dg_p.append(x.new_zeros(bt.T - pos, out_dim))
+                du_p.append(x.new_zeros(bt.T - pos, out_dim))
+            dg = dg_p[0] if len(dg_p) == 1 else torch.cat(dg_p, dim=0)
+            du = du_p[0] if len(du_p) == 1 else torch.cat(du_p, dim=0)
+            return torch.cat([g + dg, u + du], dim=-1)
         x_tile_cache = {}
         dg = self._lora_delta(x, li, "gate_proj", bt, x_tile_cache)
         du = self._lora_delta(x, li, "up_proj", bt, x_tile_cache)
@@ -466,4 +577,6 @@ class Forward:
     def token_losses(self, bt: Batch):
         """Per answer-token loss (fp32), aligned with bt.pred / bt.tgt / bt.wts."""
         h = self.hidden(bt).index_select(0, bt.pred)
+        if _HAS_TRITON and h.is_cuda and h.dtype == torch.float16 and os.environ.get("SOUP_TRITON_CE", "1") != "0":
+            return TritonChunkedCE.apply(h, self.m.lm_head, bt.tgt, self.ce_chunk)
         return ChunkedCE.apply(h, self.m.lm_head, bt.tgt, self.ce_chunk)

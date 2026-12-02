@@ -20,8 +20,9 @@ BATCH_GAP = _f("SOUP_BATCH_GAP", 0)           # tokens of one batch iteration af
 BATCH_SLACK = 45.0                            # skip that batch step when any fast job has this little time left
 LRSF_SLACK = _f("SOUP_LRSF_SLACK", 120.0)     # use most-remaining-steps batch order above this deadline slack
 DISPATCH_CAP = _f("SOUP_DISPATCH_CAP", 6144)  # max queued+running batch tokens per worker from central pull queue
-CE_CHUNK = _f("SOUP_CE_CHUNK", 256)           # answer tokens per lm_head chunk
+CE_CHUNK = _f("SOUP_CE_CHUNK", 1024)          # answer tokens per lm_head chunk (Triton CE optimal)
 GRAD_CKPT = _f("SOUP_GRAD_CKPT", 0)
+LEN_JITTER = float(os.environ.get("SOUP_LEN_JITTER", "-1.0"))  # <0: random step order; >=0: length-grouped + jitter
 ADAPTER_MEM_GB = _f("SOUP_ADAPTER_MEM_GB", 6.0)  # resident adapter weights + grads + Adam states per GPU
 N_WORKERS = _f("SOUP_WORKERS", 0)             # 0: one per visible GPU
 
