@@ -103,6 +103,7 @@ class Service:
         self.pending_fast: list[JobState] = []
         self.pending_batch: list[JobState] = []
         self.steal_inflight: float = 0.0
+        self._rr: int = 0
         self.lock = threading.Lock()
         self.ctx = mp.get_context("spawn")
         self.outbox = self.ctx.Queue()
@@ -191,10 +192,12 @@ class Service:
         ready_list = sorted(self.ready)
 
         # 1. Fast jobs always dispatch immediately to the ready worker with least fast load
+        n_dev = len(self.devices)
         self.pending_fast.sort(key=lambda s: (s.deadline, s.arrival))
         while self.pending_fast:
             s = self.pending_fast.pop(0)
-            i = min(ready_list, key=lambda w: (fast_tok[w], batch_tok[w] + fast_tok[w]))
+            i = min(ready_list, key=lambda w: (fast_tok[w], batch_tok[w] + fast_tok[w], (w - self._rr) % n_dev))
+            self._rr = (i + 1) % n_dev
             s.worker = i
             fast_tok[i] += s.remaining_tokens
             fast_cnt[i] += 1
@@ -207,7 +210,9 @@ class Service:
                      or (fast_cnt[w] == 0 and batch_step_tok[w] < C.DISPATCH_CAP and batch_cnt[w] < 28)]
             if not cands:
                 break
-            i = min(cands, key=lambda w: (fast_cnt[w] + batch_cnt[w] > 0, batch_step_tok[w], batch_tok[w]))
+            i = min(cands, key=lambda w: (fast_cnt[w] + batch_cnt[w] > 0, batch_step_tok[w], batch_tok[w],
+                                          (w - self._rr) % n_dev))
+            self._rr = (i + 1) % n_dev
             s = self._pop_next_batch_locked(now)
             s.worker = i
             batch_tok[i] += s.remaining_tokens

@@ -75,12 +75,13 @@ def warmup(engine, JobRun):
     for idx, (r, targets, n_rows, L) in enumerate((
         (16, all_t, 24, 400),
         (8, ["q_proj", "v_proj"], 8, 900),
+        (8, ["q_proj", "k_proj", "v_proj", "o_proj"], 4, 160),
         (64, all_t, 6, 120),
     )):
         j = JobRun(_warmup_job(f"warmup-{idx}", r, targets, n_rows, L, 8, idx))
         while j.done_steps < min(j.total_steps, 2):
             engine.iterate([j])
-    # Also warm up the batched multi-adapter torch.bmm path (N >= 3)
+    # Also warm up the batched multi-adapter torch.bmm path (N >= 4, short segments)
     multi = [JobRun(_warmup_job(f"warmup-m{k}", 8 if k % 2 else 16, all_t, 4, 160, 2, 10 + k)) for k in range(4)]
     for _ in range(2):
         engine.iterate(multi)

@@ -128,3 +128,32 @@ def test_batched_bmm_multi_adapter_matches_peft(setup):
         for k, g in grads.items():
             rel = (ours_g[k] - g).norm() / (g.norm() + 1e-12)
             assert rel < 1e-3, (slot, k, float(rel))
+
+
+def test_single_adapter_layer_matches_peft(setup):
+    """Exercise len(segments) == 1 compiled-ready single-layer path with ATTN subset."""
+    path, tok, base, hf = setup
+    fmt = Formatter(tok)
+    enc = fmt.encode_many(ROWS, 64)
+    tg = ["q_proj", "k_proj", "v_proj", "o_proj"]
+    a = Adapter(8, 16, tg, 1e-4, 21, base)
+    with torch.no_grad():
+        for k in a.B:
+            a.B[k].normal_(0, 0.02)
+    ntok = sum(sum(1 for x in l[1:] if x != -100) for _, l in enc)
+    rows = [(0, i, l) for i, l in enc]
+    fwd = Forward(base, ce_chunk=5)
+    a.cast()
+    bt = Batch(rows, {0: 1.0 / ntok}, {0: a}, torch.device("cpu"))
+    assert len(bt.segments) == 1
+    losses = fwd.token_losses(bt)
+    (losses * bt.wts).sum().backward()
+    ours = float(losses.detach().sum()) / ntok
+    a.uncast()
+    ref, grads = ref_loss_and_grads(hf, a, enc, tg, 8, 16)
+    assert abs(ours - ref) < 1e-4, (ours, ref)
+    ours_g = a.grads_for_export()
+    assert set(ours_g) == set(grads)
+    for k, g in grads.items():
+        rel = (ours_g[k] - g).norm() / (g.norm() + 1e-12)
+        assert rel < 1e-3, (k, float(rel))
