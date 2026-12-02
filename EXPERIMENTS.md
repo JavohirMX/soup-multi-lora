@@ -1,10 +1,8 @@
 # Experiments
 
-Lab notebook for the dev runs. Each section says what changed, why, the numbers, and the decision. Later runs append a section. [`WRITEUP.md`](WRITEUP.md) is the page pasted on the competition site and stays on the locked 1.821 run until a full four-scenario score exists.
+Lab notebook for the dev runs. Each section says what changed, why, the numbers, and the decision. Later runs append a section. [`WRITEUP.md`](WRITEUP.md) is the page pasted on the competition site and stays on the latest promoted full four-scenario score (`1.928` at `5688ff0`).
 
-The trainer, the loss, and the fp16 path have not changed since version 5. Every experiment below is the scheduler only, on the dev notebook. The submission notebook has not been pushed again.
-
-## 1. Locked score
+## 1. Locked score (v5)
 
 Notebook `javohirmx/soup-multi-lora-service` version 5, solution commit `b06c825`. Open seed, 2× T4. Score **1.821**. API, quality, and isolation passed. 186/186 jobs on time. Tie-break mean fast p95 is 0.694.
 
@@ -88,3 +86,29 @@ Dev notebook at commit `44b0f9e`. Files: `local/probes-5/`.
 | Tiny | 60/60 | 2.087 | 1.21 / 2.75 | 47 s | +0.0013 / 0.0688 |
 
 **Decision.** Do not promote `fill=2048`: Tiny `fast_p95 = 2.75` is too close to the `3.0×` fast deadline cap for a hidden seed. Version 5 remains the locked submission while we test engine + scheduler improvements (fused base projections, compiled pure-tensor ops, batched multi-LoRA, contiguous adapter slabs, `INIT_SCALE=4096`, aligned `MB_TOKENS=ITER_TOKENS=4096`, central pull-queue + work-stealing, and slack-aware LRSF) with `fill=0`.
+
+## 6. Engine + pull-queue + work-stealing (1.928)
+
+Dev notebook version 8, solution commit `5688ff0`. Files: `local/dev-v8/`.
+
+Changes over `v5`:
+- Base projection fusion (`qkv_proj`, `gate_up_proj`), pure-tensor `torch.compile(dynamic=True)` on `_rms_impl`, `_qk_norm_rope_impl`, `_silu_mul_impl` (zero graph breaks, warmed up in 40 s startup), tiled `torch.bmm` multi-LoRA (`N >= 3`), and saved-`lse` in-place `ChunkedCE` (`ce_chunk=512`).
+- Contiguous `[n_layers, ...]` adapter slabs (`<= 14` tensors instead of 392), `INIT_SCALE=4096.0` with `GROWTH_INTERVAL=100`, 128-token length-bucketed micro-batching, aligned `MB_TOKENS=ITER_TOKENS=4096`.
+- 4-thread `tok_pool`, central pull-queue dispatch (`DISPATCH_CAP=6144` per-step batch tokens), idle-GPU work-stealing, and slack-aware LRSF batch ordering (`LRSF_SLACK=120 s`), with `BATCH_FILL=0` and `BATCH_GAP=0`.
+
+**Bench (`local/dev-v8/bench.json`).**
+- `latency`: `bs=1` 0.1613 s (`944 tok/s`, vs 840); `bs=8` 0.5889 s (`4202 tok/s`, vs 3025); `bs=16, r=4, targets=2` 0.2593 s (`5279 tok/s`, vs 3476).
+- `compile` (`SOUP_COMPILE=0 -> 1`): `n=1` `2829 -> 3705` (`1.310×`, warmup 0.73 s), `n=8` `2259 -> 2527` (`1.119×`, warmup 8.03 s, no thrashing), `n=24` `2294 -> 2883 tok/s` (`1.257×`, warmup 21.91 s).
+- `mb`: `mb_tokens=4096` fit at `12.16 GB` (`0` OOMs); `5120` hit 1 OOM and halved cleanly.
+- `shared` vs `tiny_shared`: `shared` dropped from `4204 tok/s` (`n=1`) to `2812` (`n=4`) because `_TileGroup` copied `X_tile` on long `2500`-token segments where direct `F.linear` is already compute-bound; `tiny_shared` held `2214–2356 tok/s` (`n=4..24`).
+
+**Full open-seed stand.** Score **1.928** (all gates passed: API, quality, isolation, `186/186` on time), tie-break mean fast p95 **0.535** (down from 0.694). Ready in 40 s. `0` overflows across 5,724 steps, `0` OOMs (`max_mem_gb = 11.45` / `11.61`), `19–20` live cross-GPU migrations.
+
+| scenario | on time | ratio | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 1.654 | 0.39 / 0.49 | 21 s | −0.0026 / 0.0134 |
+| Burst | 56/56 | 3.165 | 0.41 / 0.47 | 258 s | +0.0002 / 0.0169 |
+| Hetero | 30/30 | 1.241 | 0.49 / 0.56 | 73 s | +0.0002 / 0.0456 |
+| Tiny | 60/60 | 2.124 | 0.56 / 0.62 | 44 s | +0.0014 / 0.0685 |
+
+**Decision.** Promote commit `5688ff0` to `soup-multi-lora-service` (beats `1.821` across every scenario and tie-breaker with `0` overflows and wide SLA margins). Next dev target: gate `_TileGroup` on short segments (`avg_seg_len <= 384`), fuse `qkv`/`gate_up` `bmm`, balance GPU 0/1 tie-breaks, and add a compiled `N=1` fast path to cut `bs=1` launch latency.
