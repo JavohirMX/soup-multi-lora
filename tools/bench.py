@@ -322,7 +322,7 @@ def main():
         import glob
         kit = os.path.dirname(sorted(glob.glob("/kaggle/input/**/run_stand.sh", recursive=True))[0])
     out = {"gpu": torch.cuda.get_device_name(0), "torch": torch.__version__}
-    from bench_probes import sec_kernels, sec_pack_ab, sec_profile, sec_tiny_lora
+    from bench_probes import sec_kernels, sec_pack_ab, sec_profile, sec_tiny_lora, sec_v13_probes
     for s in a.sections.split(","):
         try:
             {"shared": sec_shared, "latency": sec_latency, "mb": sec_mb,
@@ -331,6 +331,7 @@ def main():
              "profile": lambda b, o: sec_profile(b, o, synth_job),
              "kernels": lambda b, o: sec_kernels(b, o, synth_job),
              "tiny_lora": lambda b, o: sec_tiny_lora(b, o, synth_job),
+             "v13": lambda b, o: sec_v13_probes(b, o, synth_job),
              "pack_ab": lambda b, o: sec_pack_ab(b, o, kit)}[s](base, out) \
                 if s != "quality" else sec_quality(base, out, a.quality_jobs, kit)
         except Exception:

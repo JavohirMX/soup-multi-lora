@@ -744,3 +744,181 @@ def sec_tiny_lora(base: Base, out: dict, synth_job):
     finally:
         M.LORA_BMM_MIN, M.LORA_TILE_MAX = orig_min, orig_tile
     out["tiny_lora"] = results
+
+
+def _probe_v13_cudagraph(base: Base, out: dict, synth_job):
+    """Test CUDAGraph N=1 (bs=1..2) with eager leaf ops inside graph + shared pool."""
+    dev = base.device
+    results = []
+    pool = torch.cuda.graph_pool_handle()
+    prev_compile = os.environ.get("SOUP_COMPILE")
+    os.environ["SOUP_COMPILE"] = "0"
+    try:
+        from service.engine import Adapter
+        fwd_eager = Forward(base, ce_chunk=1024, grad_ckpt=False)
+        for bs, L in ((1, 160), (1, 256), (2, 256)):
+            try:
+                eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+                eng.fwd = fwd_eager
+                j_eager = synth_job("cg_e", 64, bs, max(48, L // 2), min(L, int(L * 0.85)), r=16, targets=list(TARGETS), seed=5)
+                for _ in range(3):
+                    eng.iterate([j_eager])
+                _sync()
+                t0 = time.perf_counter()
+                for _ in range(10):
+                    eng.iterate([j_eager])
+                _sync()
+                eager_ms = (time.perf_counter() - t0) / 10 * 1000
+
+                # Static buffers for (bs, L)
+                ad = Adapter(16, 32, list(TARGETS), 1e-4, 5, base)
+                # Static tokens & prediction positions up to bs * L
+                T_st = bs * L
+                ids_buf = torch.zeros(T_st, dtype=torch.long, device=dev)
+                pos_buf = torch.arange(L, device=dev).repeat(bs)
+                flat_buf = torch.arange(T_st, dtype=torch.long, device=dev)
+                n_pred = bs * (L - 1)
+                pred_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
+                tgt_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
+                wts_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
+
+                rows = [(0, j_eager.rows[k][0] + [0] * (L - len(j_eager.rows[k][0])),
+                         j_eager.rows[k][1] + [-100] * (L - len(j_eager.rows[k][1]))) for k in range(bs)]
+                bt0 = Batch(rows, {0: ad.loss_scale / 100.0}, {0: ad}, dev)
+                ids_buf.copy_(bt0.ids)
+                k_n = bt0.pred.numel()
+                pred_buf[:k_n].copy_(bt0.pred)
+                tgt_buf[:k_n].copy_(bt0.tgt)
+                wts_buf[:k_n].copy_(bt0.wts)
+                bt0.ids, bt0.pos, bt0.flat = ids_buf, pos_buf, flat_buf
+                bt0.pred, bt0.tgt, bt0.wts = pred_buf, tgt_buf, wts_buf
+
+                def step_fn():
+                    ad.opt.zero_grad(set_to_none=False)
+                    ad.cast()
+                    losses = fwd_eager.token_losses(bt0)
+                    (losses * bt0.wts).sum().backward()
+                    return losses
+
+                # Warmup on main stream first so params/opt/triton init cleanly
+                for _ in range(3):
+                    step_fn()
+                    ad.opt.step()
+                _sync()
+
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g, pool=pool):
+                    losses_out = step_fn()
+
+                _sync()
+                t0 = time.perf_counter()
+                for _ in range(10):
+                    # Realistic step: copy inputs into static buffers, replay graph, clip + opt.step()
+                    ids_buf.copy_(bt0.ids)
+                    g.replay()
+                    torch.nn.utils.clip_grad_norm_(ad.params, 1.0, foreach=True)
+                    ad.opt.step()
+                _sync()
+                cg_ms = (time.perf_counter() - t0) / 10 * 1000
+                rec = {"bs": bs, "L": L, "eager_ms": round(eager_ms, 1), "cg_ms": round(cg_ms, 1),
+                       "speedup": round(eager_ms / cg_ms, 2)}
+                del g, losses_out, bt0, ad, eng
+            except Exception:
+                rec = {"bs": bs, "L": L, "error": traceback.format_exc()[-1000:]}
+            print("v13_cg", rec, flush=True)
+            results.append(rec)
+            torch.cuda.empty_cache()
+    finally:
+        if prev_compile is None:
+            os.environ.pop("SOUP_COMPILE", None)
+        else:
+            os.environ["SOUP_COMPILE"] = prev_compile
+    out["v13_cudagraph"] = results
+
+
+def _probe_v13_tiny_tiles_and_ce(base: Base, out: dict, synth_job):
+    """Benchmark LORA_TILE_MAX in {128, 256, 512} on tiny_n8 and Triton CE warp/block variants."""
+    import service.model as M
+    orig_min, orig_tile = M.LORA_BMM_MIN, M.LORA_TILE_MAX
+    tile_res = []
+    try:
+        M.LORA_BMM_MIN = 4
+        for tmax in (128, 256, 512):
+            M.LORA_TILE_MAX = tmax
+            eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+            jobs = [synth_job(f"t{i}", 64, 1 if i % 2 == 0 else 2, 60, 256, r=8 if i % 2 else 16,
+                              targets=list(TARGETS), seed=i) for i in range(8)]
+            for _ in range(2):
+                eng.iterate(jobs)
+            _sync()
+            t0 = time.perf_counter()
+            tok = 0
+            for _ in range(8):
+                tok += sum(j.next_step_tokens() for j in jobs)
+                eng.iterate(jobs)
+            _sync()
+            dt = time.perf_counter() - t0
+            rec = {"tile_max": tmax, "iter_ms": round(dt / 8 * 1000, 1), "tok_per_s": round(tok / dt)}
+            print("v13_tile", rec, flush=True)
+            tile_res.append(rec)
+            del jobs, eng
+            torch.cuda.empty_cache()
+    finally:
+        M.LORA_BMM_MIN, M.LORA_TILE_MAX = orig_min, orig_tile
+    out["v13_tiny_tiles"] = tile_res
+
+    # Triton CE block/warp sweep
+    import triton
+    import triton.language as tl
+    from service.model import _ce_bwd_inplace_kernel, _ce_fwd_lse_kernel
+    dev = base.device
+    h = torch.randn(2048, base.hidden, device=dev, dtype=base.dtype, requires_grad=True)
+    tgt = torch.randint(0, base.lm_head.shape[0], (2048,), device=dev)
+    ce_res = []
+    for block, warps in ((4096, 4), (4096, 8), (8192, 8)):
+        try:
+            class _CEVar(torch.autograd.Function):
+                @staticmethod
+                def forward(ctx, h_, W_, tgt_):
+                    n, V = h_.shape[0], W_.shape[0]
+                    o = torch.empty(n, dtype=torch.float32, device=h_.device)
+                    lse = torch.empty(n, dtype=torch.float32, device=h_.device)
+                    for s in range(0, n, 1024):
+                        e = min(s + 1024, n)
+                        lg = h_[s:e] @ W_.t()
+                        _ce_fwd_lse_kernel[(e - s,)](lg, tgt_[s:e], o[s:e], lse[s:e], lg.stride(0), V,
+                                                     BLOCK=block, num_warps=warps)
+                    ctx.save_for_backward(h_, W_, tgt_, lse)
+                    return o
+                @staticmethod
+                def backward(ctx, g_):
+                    h_, W_, tgt_, lse = ctx.saved_tensors
+                    n, V = h_.shape[0], W_.shape[0]
+                    gh = torch.empty_like(h_)
+                    for s in range(0, n, 1024):
+                        e = min(s + 1024, n)
+                        lg = h_[s:e] @ W_.t()
+                        _ce_bwd_inplace_kernel[(e - s,)](lg, tgt_[s:e], lse[s:e], g_[s:e], lg.stride(0), V,
+                                                         BLOCK=block, num_warps=warps)
+                        gh[s:e] = lg @ W_
+                    return gh, None, None
+            for _ in range(2):
+                h.grad = None
+                _CEVar.apply(h, base.lm_head, tgt).mean().backward()
+            _sync()
+            t0 = time.perf_counter()
+            for _ in range(10):
+                h.grad = None
+                _CEVar.apply(h, base.lm_head, tgt).mean().backward()
+            _sync()
+            rec = {"block": block, "warps": warps, "ms": round((time.perf_counter() - t0) / 10 * 1000, 2)}
+        except Exception:
+            rec = {"block": block, "warps": warps, "error": traceback.format_exc()[-500:]}
+        print("v13_ce", rec, flush=True)
+        ce_res.append(rec)
+    out["v13_ce"] = ce_res
+
+
+def sec_v13_probes(base: Base, out: dict, synth_job):
+    _probe_v13_tiny_tiles_and_ce(base, out, synth_job)
+    _probe_v13_cudagraph(base, out, synth_job)
