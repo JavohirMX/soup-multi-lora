@@ -1,11 +1,9 @@
-"""Frozen Qwen3 base with fused projections, compiled single-adapter & leaf ops, and short-segment batched LoRA.
+"""Frozen Qwen3 base with fused projections, compiled leaf base ops, and short-segment batched LoRA.
 
 Tokens of all rows in a micro-batch are packed into one [T, hidden] tensor with rows of one adapter contiguous.
-Base qkv and gate_up projections are fused at load time:
-- When a micro-batch has 1 adapter (e.g. fast jobs), the entire single transformer layer is pure-tensor and
-  compiled once with dynamic=True on CUDA (28x smaller graph than compiling the whole model).
-- When >= 4 adapters share short segments (e.g. Tiny), LoRA runs via tiled torch.bmm with fused QKV/GateUp A-bmm.
-- Long-segment multi-adapter micro-batches (e.g. Steady/Burst) use zero-copy direct F.linear slices.
+Base qkv and gate_up projections are fused at load time; pure-tensor norm, RoPE, and SwiGLU ops are compiled
+with dynamic=True on CUDA (zero graph breaks). When >= 4 adapters share short segments (e.g. Tiny), LoRA runs
+via tiled torch.bmm with fused QKV/GateUp A-bmm; long-segment multi-adapter micro-batches use direct F.linear.
 """
 from __future__ import annotations
 
@@ -55,75 +53,6 @@ def _qk_norm_rope_impl(
 def _silu_mul_impl(gu: torch.Tensor) -> torch.Tensor:
     g, u = gu.chunk(2, dim=-1)
     return F.silu(g) * u
-
-
-def _pre_attn_single_impl(
-    h: torch.Tensor,
-    in_norm: torch.Tensor,
-    q_norm: torch.Tensor,
-    k_norm: torch.Tensor,
-    qkv_proj: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    q_dim: int,
-    kv_dim: int,
-    n_heads: int,
-    n_kv: int,
-    head_dim: int,
-    eps: float,
-    aq: torch.Tensor | None, bq: torch.Tensor | None,
-    ak: torch.Tensor | None, bk: torch.Tensor | None,
-    av: torch.Tensor | None, bv: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    T = h.shape[0]
-    x = _rms_impl(h, in_norm, eps)
-    qkv = F.linear(x, qkv_proj)
-    q, k, v = qkv.split([q_dim, kv_dim, kv_dim], dim=-1)
-    if aq is not None:
-        q = q + F.linear(F.linear(x, aq), bq)
-    if ak is not None:
-        k = k + F.linear(F.linear(x, ak), bk)
-    if av is not None:
-        v = v + F.linear(F.linear(x, av), bv)
-    q = q.view(T, n_heads, head_dim)
-    k = k.view(T, n_kv, head_dim)
-    v = v.view(T, n_kv, head_dim)
-    q, k = _qk_norm_rope_impl(q, k, q_norm, k_norm, cos, sin, eps)
-    return q, k, v
-
-
-def _post_attn_single_impl(
-    h: torch.Tensor,
-    o: torch.Tensor,
-    post_norm: torch.Tensor,
-    o_proj: torch.Tensor,
-    gate_up_proj: torch.Tensor,
-    down_proj: torch.Tensor,
-    eps: float,
-    ao: torch.Tensor | None, bo: torch.Tensor | None,
-    ag: torch.Tensor | None, bg: torch.Tensor | None,
-    au: torch.Tensor | None, bu: torch.Tensor | None,
-    ad: torch.Tensor | None, bd: torch.Tensor | None,
-) -> torch.Tensor:
-    oy = F.linear(o, o_proj)
-    if ao is not None:
-        oy = oy + F.linear(F.linear(o, ao), bo)
-    h = h + oy
-    x = _rms_impl(h, post_norm, eps)
-    gu = F.linear(x, gate_up_proj)
-    if ag is not None or au is not None:
-        g, u = gu.chunk(2, dim=-1)
-        if ag is not None:
-            g = g + F.linear(F.linear(x, ag), bg)
-        if au is not None:
-            u = u + F.linear(F.linear(x, au), bu)
-        act = F.silu(g) * u
-    else:
-        act = _silu_mul_impl(gu)
-    dy = F.linear(act, down_proj)
-    if ad is not None:
-        dy = dy + F.linear(F.linear(act, ad), bd)
-    return h + dy
 
 
 def _probe_gqa_efficient(device: torch.device, dtype: torch.dtype, n_heads: int, n_kv: int, head_dim: int) -> bool:
@@ -347,7 +276,6 @@ class Forward:
     def __init__(self, base: Base, ce_chunk=256, grad_ckpt=False):
         self.m, self.ce_chunk, self.grad_ckpt = base, ce_chunk, grad_ckpt
         use_compile = (not grad_ckpt) and base.device.type == "cuda" and os.environ.get("SOUP_COMPILE", "1") != "0"
-        use_single_compile = use_compile and os.environ.get("SOUP_SINGLE_COMPILE", "0") == "1"
         if use_compile:
             self._rms = torch.compile(_rms_impl, dynamic=True)
             self._qk_rope = torch.compile(_qk_norm_rope_impl, dynamic=True)
@@ -356,13 +284,6 @@ class Forward:
             self._rms = _rms_impl
             self._qk_rope = _qk_norm_rope_impl
             self._silu_mul = _silu_mul_impl
-        self._use_single_split = use_single_compile
-        if use_single_compile:
-            self._pre_single = torch.compile(_pre_attn_single_impl, dynamic=True)
-            self._post_single = torch.compile(_post_attn_single_impl, dynamic=True)
-        else:
-            self._pre_single = _pre_attn_single_impl
-            self._post_single = _post_attn_single_impl
 
     def _get_stacked_ab(self, bt: Batch, name: str, grp: _TileGroup) -> tuple[torch.Tensor, torch.Tensor]:
         cache = getattr(bt, "_ab_cache", None)
@@ -535,41 +456,6 @@ class Forward:
     def hidden(self, bt: Batch):
         m = self.m
         h = F.embedding(bt.ids, m.embed)
-        if len(bt.segments) == 1 and not self.grad_ckpt and self._use_single_split:
-            ad = bt.segments[0][2]
-            cos, sin = m.cos[bt.pos][:, None, :], m.sin[bt.pos][:, None, :]
-            BL = bt.B * bt.L
-            rep = m.n_heads // m.n_kv
-            for li in range(m.n_layers):
-                P = m.layers[li]
-                aq, bq = ad.half_weights(li, "q_proj") or (None, None)
-                ak, bk = ad.half_weights(li, "k_proj") or (None, None)
-                av, bv = ad.half_weights(li, "v_proj") or (None, None)
-                ao, bo = ad.half_weights(li, "o_proj") or (None, None)
-                ag, bg = ad.half_weights(li, "gate_proj") or (None, None)
-                au, bu = ad.half_weights(li, "up_proj") or (None, None)
-                adn, bdn = ad.half_weights(li, "down_proj") or (None, None)
-                q, k, v = self._pre_single(
-                    h, P["in_norm"], P["q_norm"], P["k_norm"], P["qkv_proj"], cos, sin,
-                    m.q_dim, m.kv_dim, m.n_heads, m.n_kv, m.head_dim, m.eps,
-                    aq, bq, ak, bk, av, bv,
-                )
-                if not m.use_gqa:
-                    k = k.repeat_interleave(rep, dim=1)
-                    v = v.repeat_interleave(rep, dim=1)
-                qp = q.new_zeros(BL, m.n_heads, m.head_dim).index_copy(0, bt.flat, q).view(
-                    bt.B, bt.L, m.n_heads, m.head_dim).transpose(1, 2)
-                kp = k.new_zeros(BL, k.shape[1], m.head_dim).index_copy(0, bt.flat, k).view(
-                    bt.B, bt.L, k.shape[1], m.head_dim).transpose(1, 2)
-                vp = v.new_zeros(BL, v.shape[1], m.head_dim).index_copy(0, bt.flat, v).view(
-                    bt.B, bt.L, v.shape[1], m.head_dim).transpose(1, 2)
-                o = F.scaled_dot_product_attention(qp, kp, vp, is_causal=True, enable_gqa=m.use_gqa)
-                o = o.transpose(1, 2).reshape(BL, m.q_dim).index_select(0, bt.flat)
-                h = self._post_single(
-                    h, o, P["post_norm"], P["o_proj"], P["gate_up_proj"], P["down_proj"], m.eps,
-                    ao, bo, ag, bg, au, bu, adn, bdn,
-                )
-            return self._rms(h, m.norm, m.eps)
         for li in range(m.n_layers):
             if self.grad_ckpt and torch.is_grad_enabled():
                 h = checkpoint(self._layer, h, li, bt, use_reentrant=False)

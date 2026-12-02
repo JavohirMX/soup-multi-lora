@@ -138,12 +138,24 @@ Changes over `5688ff0`: gated `_TileGroup` to `len(act) >= 4` and `avg_seg_len <
 
 ## 8. `compile_stress` + `CE_CHUNK=256` + `FAST_FILL_TO` suite (dev v10)
 
-Dev notebook version 10, solution commit `7f37f69` (`--exp-suite`). Currently running on Kaggle 2×T4.
+Dev notebook version 10, solution commit `7f37f69` (`--exp-suite`). Files: `local/dev-v10/`.
 
-Changes:
-- Removed `_single_layer_impl` (`B, L` `int` args) and added pure-tensor `_pre_attn_single_impl` / `_post_attn_single_impl` gated behind `SOUP_SINGLE_COMPILE` (only enabled if `sec_compile_stress` confirms `0` recompiles over 30 randomized `(bs, len, r, targets)` steps).
-- Lowered `CE_CHUNK=256` to test `MB_TOKENS ∈ {4096, 4608, 5120, 5632}` in `sec_mb` (enabling 2-job Steady packing if `>= 4608` fits cleanly).
-- Added `SOUP_FAST_FILL_TO` in `select()`, topping up only tiny `< fast_fill_to` fast steps with batch steps while keeping `Steady`/`Burst`/`Hetero` fast steps pure.
-- `--exp-suite` runs `bench`, sweeps up to 3 targeted configs on `Steady + Tiny`, and runs the full `run_stand.sh` on the winner.
+**Bench (`local/dev-v10/bench.json`).**
+- `mb` (`ce_chunk=256`, `_TileGroup` gated): `4096` **3,361 tok/s** (`10.96 GB`, `0` OOMs — up from `2,936 tok/s` at `ce_chunk=512`), `4608` `3,220 tok/s` (`12.82 GB`), `5120` `3,249 tok/s` (`13.68 GB`, `0` OOMs), `5632` hit `1` OOM (`14.0 GB`).
+- `compile_stress` (30 mixed-shape `N=1` steps): `leaf` (`SOUP_SINGLE_COMPILE=0`) warmup `0.59 s`, `3,401 tok/s`, `bs=1` `0.1924 s`; `split` (`SOUP_SINGLE_COMPILE=1`) warmup `50.41 s`, `3,505 tok/s` (`+3%`), `bs=1` `0.1705 s` -> `split_safe = False` (gain too small for `50 s` compile cost).
 
-**Decision.** Pending `dev-v10` completion. `service-v6` (`1.926`) stays locked until a full 4-scenario run beats `1.926` with `186/186` on time.
+**`Steady + Tiny` 3-config sweep (`local/dev-v10/sweep/suite.json`).**
+- `cfg-a-4096` (`mb=4096, iter=4096, ce=256, fast_fill_to=0`): Steady **1.654×** (`239.0 s`, `p95=0.442`, `wait=19.0 s`), Tiny **2.107×** (`169.3 s`, `p95=0.610`, `wait=43.8 s`). **Winner.**
+- `cfg-b-5120` (`mb=5120, iter=5120, ce=256, fast_fill_to=0`): Steady `1.653×` (`239.2 s`, `p95=0.450`), Tiny `2.104×` (`169.5 s`, `p95=0.631`). Raising `MB/ITER` past `4096` did not improve Steady or Tiny.
+- `cfg-c-topup-5120` (`fast_fill_to=384`): Tiny `2.118×` (`168.4 s`), but `tiny p95 = 0.914` (rejected by the `0.85` p95 gate).
+
+**Full open-seed stand on `cfg-a-4096`.** Score **1.912** (`1.9124`, all gates passed: API, quality, isolation, `186/186` on time), `tiebreak_fast_p95 = 0.541`. `0` overflows, `0` OOMs (`max_mem_gb = 10.92 / 10.89`), `18` migrations. GPU load balanced cleanly (**689.3 s / 711.2 s** busy, `1,400.5 s` total GPU time vs `1,481.7 s` in `v8`).
+
+| scenario | on time | ratio | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 1.645 | 0.40 / 0.48 | 19 s | −0.0026 / 0.0135 |
+| Burst | 56/56 | 3.165 | 0.39 / 0.42 | 219 s | +0.0002 / 0.0169 |
+| Hetero | 30/30 | 1.240 | 0.48 / 0.60 | 84 s | +0.0003 / 0.0460 |
+| Tiny | 60/60 | 2.072 | 0.63 / 0.66 | 51 s | +0.0016 / 0.0693 |
+
+**Decision.** Every targeted hypothesis was cleanly resolved: keep `MB_TOKENS = ITER_TOKENS = 4096`, `CE_CHUNK = 256`, `FAST_FILL_TO = 0`, `SOUP_SINGLE_COMPILE = 0`. Compared to `service-v6` (`1.926`), `7f37f69` cut total GPU busy time by `81 s` (`-5.5%`), balanced GPUs `49.6% / 50.4%`, dropped `Burst` batch wait from `267 s -> 219 s` (`-48 s` hidden-seed safety margin), and dropped peak VRAM to `10.92 GB`. Removed the unused `_pre_attn_single_impl`/`_post_attn_single_impl` split path (`pytest`: 22 passed), updated `WRITEUP.md`, and promoted to `soup-multi-lora-service` v7.

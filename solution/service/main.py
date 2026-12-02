@@ -29,10 +29,8 @@ def devices():
 
 
 def main():
-    sc = os.environ.get("SOUP_SINGLE_COMPILE", "0")
     print(f"SCHED mb={C.MB_TOKENS} iter={C.ITER_TOKENS} ce={C.CE_CHUNK} "
-          f"batch_fill={C.BATCH_FILL} fast_fill_to={C.FAST_FILL_TO} batch_gap={C.BATCH_GAP} "
-          f"single_compile={sc}", flush=True)
+          f"batch_fill={C.BATCH_FILL} fast_fill_to={C.FAST_FILL_TO} batch_gap={C.BATCH_GAP}", flush=True)
     holder = {}
     app = create_app(holder)
 

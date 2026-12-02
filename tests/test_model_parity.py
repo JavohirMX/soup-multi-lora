@@ -131,7 +131,7 @@ def test_batched_bmm_multi_adapter_matches_peft(setup):
 
 
 def test_single_adapter_layer_matches_peft(setup):
-    """Exercise len(segments) == 1 path (both standard and split _pre_single/_post_single) with ATTN subset."""
+    """Exercise len(segments) == 1 single-adapter path with ATTN subset."""
     path, tok, base, hf = setup
     fmt = Formatter(tok)
     enc = fmt.encode_many(ROWS, 64)
@@ -142,22 +142,18 @@ def test_single_adapter_layer_matches_peft(setup):
             a.B[k].normal_(0, 0.02)
     ntok = sum(sum(1 for x in l[1:] if x != -100) for _, l in enc)
     rows = [(0, i, l) for i, l in enc]
-    for use_split in (False, True):
-        fwd = Forward(base, ce_chunk=5)
-        fwd._use_single_split = use_split
-        a.cast()
-        bt = Batch(rows, {0: 1.0 / ntok}, {0: a}, torch.device("cpu"))
-        assert len(bt.segments) == 1
-        losses = fwd.token_losses(bt)
-        (losses * bt.wts).sum().backward()
-        ours = float(losses.detach().sum()) / ntok
-        a.uncast()
-        ref, grads = ref_loss_and_grads(hf, a, enc, tg, 8, 16)
-        assert abs(ours - ref) < 1e-4, (use_split, ours, ref)
-        ours_g = a.grads_for_export()
-        assert set(ours_g) == set(grads)
-        for k, g in grads.items():
-            rel = (ours_g[k] - g).norm() / (g.norm() + 1e-12)
-            assert rel < 1e-3, (use_split, k, float(rel))
-        for p in a.params:
-            p.grad = None
+    fwd = Forward(base, ce_chunk=5)
+    a.cast()
+    bt = Batch(rows, {0: 1.0 / ntok}, {0: a}, torch.device("cpu"))
+    assert len(bt.segments) == 1
+    losses = fwd.token_losses(bt)
+    (losses * bt.wts).sum().backward()
+    ours = float(losses.detach().sum()) / ntok
+    a.uncast()
+    ref, grads = ref_loss_and_grads(hf, a, enc, tg, 8, 16)
+    assert abs(ours - ref) < 1e-4, (ours, ref)
+    ours_g = a.grads_for_export()
+    assert set(ours_g) == set(grads)
+    for k, g in grads.items():
+        rel = (ours_g[k] - g).norm() / (g.norm() + 1e-12)
+        assert rel < 1e-3, (k, float(rel))
