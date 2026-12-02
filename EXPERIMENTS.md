@@ -111,4 +111,39 @@ Changes over `v5`:
 | Hetero | 30/30 | 1.241 | 0.49 / 0.56 | 73 s | +0.0002 / 0.0456 |
 | Tiny | 60/60 | 2.124 | 0.56 / 0.62 | 44 s | +0.0014 / 0.0685 |
 
-**Decision.** Promote commit `5688ff0` to `soup-multi-lora-service` (beats `1.821` across every scenario and tie-breaker with `0` overflows and wide SLA margins). Next dev target: gate `_TileGroup` on short segments (`avg_seg_len <= 384`), fuse `qkv`/`gate_up` `bmm`, balance GPU 0/1 tie-breaks, and add a compiled `N=1` fast path to cut `bs=1` launch latency.
+**Decision.** Promoted commit `5688ff0` to `soup-multi-lora-service` v6 (commit `5afe9ce` / `9ecd89a`), which confirmed **1.926** (`1.9256`, `186/186` on time, all gates passed, ready in `54 s`, `tiebreak_fast_p95 = 0.546`: Steady `1.642`, Burst `3.167`, Hetero `1.240`, Tiny `2.131`; files: `local/service-v6/`). Next dev target: gate `_TileGroup` on short segments (`avg_seg_len <= 384`), fuse `qkv`/`gate_up` `bmm`, balance GPU 0/1 tie-breaks, and test a compiled `N=1` fast path to cut `bs=1` launch latency.
+
+## 7. Short-segment `_TileGroup` gate + `_single_layer` compile (dev v9)
+
+Dev notebook version 9, solution commit `ca94d9d`. Files: `local/dev-v9/`.
+
+Changes over `5688ff0`: gated `_TileGroup` to `len(act) >= 4` and `avg_seg_len <= 384` (using direct `F.linear` slices on long segments), fused `qkv` and `gate_up` `A-bmm` when sharing a `_TileGroup`, added round-robin worker tie-break `_rr`, and compiled `_single_layer_impl` (accepting `B: int, L: int` and 14 `Optional[Tensor]` weights) with `torch.compile(dynamic=True)`.
+
+**Bench (`local/dev-v9/bench.json`).**
+- `shared n=4..24` jumped from `2529–2812` to **`2953–3080 tok/s`** (`+17%` at `n=16`) by avoiding `_TileGroup` copies on long segments.
+- `latency bs=1` dropped from `0.1613 s` (`944 tok/s`) to **`0.1247 s` (`1221 tok/s`)**; `bs=2` dropped `0.1654 → 0.1270 s` (`2364 tok/s`).
+
+**Full open-seed stand.** Score **1.907**, ready in **240 s**, `tiebreak_fast_p95 = 0.819`, `0` overflows, `0` OOMs (`max_mem_gb = 11.31`), `22–23` migrations. All quality and isolation gates passed, **but Steady finished 39/40 in SLA**:
+
+| scenario | on time | ratio | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- |
+| Steady | 39/40 | 1.585 | 0.40 / 1.65 | 76 s | −0.0026 / 0.0139 |
+| Burst | 56/56 | 3.168 | 0.41 / 0.51 | 237 s | +0.0003 / 0.0169 |
+| Hetero | 30/30 | 1.240 | 0.50 / 0.61 | 86 s | +0.0001 / 0.0457 |
+| Tiny | 60/60 | 2.125 | 0.45 / 0.50 | 38 s | +0.0013 / 0.0677 |
+
+**Why Steady missed 1 SLA.** Passing `B: int, L: int` into `_single_layer_impl` caused Dynamo to guard on sequence length `L` and hit `torch._dynamo hit config.recompile_limit (8)` mid-scenario (`solution.log`), inflating warmup to `240 s` and stalling `st-05` (`arr=25.86 s`, `dl=66.2 s`) for ~55 s (`72.45 s`).
+
+**Decision.** Do not promote. Keep the `_TileGroup` short-segment gate, fused QKV/GateUp `bmm`, and `_rr` tie-break; replace `_single_layer_impl` with `B, L`-free `_pre_attn_single_impl` / `_post_attn_single_impl`. `service-v6` (`1.926`) stays the locked submission.
+
+## 8. `compile_stress` + `CE_CHUNK=256` + `FAST_FILL_TO` suite (dev v10)
+
+Dev notebook version 10, solution commit `7f37f69` (`--exp-suite`). Currently running on Kaggle 2×T4.
+
+Changes:
+- Removed `_single_layer_impl` (`B, L` `int` args) and added pure-tensor `_pre_attn_single_impl` / `_post_attn_single_impl` gated behind `SOUP_SINGLE_COMPILE` (only enabled if `sec_compile_stress` confirms `0` recompiles over 30 randomized `(bs, len, r, targets)` steps).
+- Lowered `CE_CHUNK=256` to test `MB_TOKENS ∈ {4096, 4608, 5120, 5632}` in `sec_mb` (enabling 2-job Steady packing if `>= 4608` fits cleanly).
+- Added `SOUP_FAST_FILL_TO` in `select()`, topping up only tiny `< fast_fill_to` fast steps with batch steps while keeping `Steady`/`Burst`/`Hetero` fast steps pure.
+- `--exp-suite` runs `bench`, sweeps up to 3 targeted configs on `Steady + Tiny`, and runs the full `run_stand.sh` on the winner.
+
+**Decision.** Pending `dev-v10` completion. `service-v6` (`1.926`) stays locked until a full 4-scenario run beats `1.926` with `186/186` on time.
