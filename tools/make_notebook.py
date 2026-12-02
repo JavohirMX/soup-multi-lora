@@ -461,9 +461,12 @@ print("SUITE:", json.dumps(json.load(open("/kaggle/working/sweep/suite.json")), 
         if a.bench:
             cells.append(code(f"""
 !cd /kaggle/working/src && python tools/bench.py --sections {a.bench_sections} 2>&1 | tee /kaggle/working/bench.log
-!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=2)[:6000])"
+import json, os
+if os.path.exists("/kaggle/working/bench.json"):
+    print(json.dumps(json.load(open("/kaggle/working/bench.json")), indent=2)[:16000])
 """))
-        cells.append(code(f"""
+        if a.scenarios or a.iso:
+            cells.append(code(f"""
 OUT = "/kaggle/working/stand-out"
 os.makedirs(OUT, exist_ok=True)
 svc = subprocess.Popen("cd /kaggle/working/solution && exec bash run.sh > /kaggle/working/stand-out/solution.log 2>&1",
@@ -478,29 +481,29 @@ while True:
 print(f"ready after {{time.time() - t0:.0f}} s")
 print(urllib.request.urlopen("http://127.0.0.1:8000/v1/stats").read().decode())
 """))
-        if a.scenarios:
-            cells.append(code(f"""
+            if a.scenarios:
+                cells.append(code(f"""
 !cd {{KIT}} && python stand_drive.py --reference reference.json --out {{OUT}}/drive --scenarios {a.scenarios} 2>&1 | tee {{OUT}}/drive.log | tail -n 40
 """))
-        if a.iso:
-            cells.append(code("""
+            if a.iso:
+                cells.append(code("""
 !cd {KIT} && python stand_isolation.py --phase train --out {OUT}/iso 2>&1 | tee {OUT}/isolation.log | tail -n 10
 """))
-        cells.append(code("""
+            cells.append(code("""
 import signal
 print(urllib.request.urlopen("http://127.0.0.1:8000/v1/stats").read().decode())
 os.killpg(svc.pid, signal.SIGTERM); time.sleep(8)
 """))
-        if a.scenarios:
-            cells.append(code("""
+            if a.scenarios:
+                cells.append(code("""
 !cd {KIT} && python stand_quality.py --drive {OUT}/drive --reference reference.json 2>&1 | tee {OUT}/quality.log | tail -n 5
 """))
-        if a.iso:
-            cells.append(code("""
+            if a.iso:
+                cells.append(code("""
 !cd {KIT} && python stand_isolation.py --phase eval --out {OUT}/iso 2>&1 | tee -a {OUT}/isolation.log | tail -n 10
 !cd {KIT} && python stand_score.py --drive {OUT}/drive --isolation {OUT}/iso 2>&1 | tee {OUT}/score.md
 """))
-        cells.append(code("""
+            cells.append(code("""
 # adapters are large; drive.json, quality.json and solution.log stay for the tail diagnosis
 !rm -rf {OUT}/drive/adapters {OUT}/iso/adapters
 print("--- steady/tiny quality ---")

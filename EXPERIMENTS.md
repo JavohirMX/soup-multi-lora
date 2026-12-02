@@ -158,4 +158,33 @@ Dev notebook version 10, solution commit `7f37f69` (`--exp-suite`). Files: `loca
 | Hetero | 30/30 | 1.240 | 0.48 / 0.60 | 84 s | +0.0003 / 0.0460 |
 | Tiny | 60/60 | 2.072 | 0.63 / 0.66 | 51 s | +0.0016 / 0.0693 |
 
-**Decision.** Every targeted hypothesis was cleanly resolved: keep `MB_TOKENS = ITER_TOKENS = 4096`, `CE_CHUNK = 256`, `FAST_FILL_TO = 0`, `SOUP_SINGLE_COMPILE = 0`. Compared to `service-v6` (`1.926`), `7f37f69` cut total GPU busy time by `81 s` (`-5.5%`), balanced GPUs `49.6% / 50.4%`, dropped `Burst` batch wait from `267 s -> 219 s` (`-48 s` hidden-seed safety margin), and dropped peak VRAM to `10.92 GB`. Removed the unused `_pre_attn_single_impl`/`_post_attn_single_impl` split path (`pytest`: 22 passed), updated `WRITEUP.md`, and promoted to `soup-multi-lora-service` v7.
+**Decision.** Every targeted hypothesis was cleanly resolved: keep `MB_TOKENS = ITER_TOKENS = 4096`, `CE_CHUNK = 256`, `FAST_FILL_TO = 0`, `SOUP_SINGLE_COMPILE = 0`. Compared to `service-v6` (`1.926`), `7f37f69` cut total GPU busy time by `81 s` (`-5.5%`), balanced GPUs `49.6% / 50.4%`, dropped `Burst` batch wait from `267 s -> 219 s` (`-48 s` hidden-seed safety margin), and dropped peak VRAM to `10.92 GB`. Promoted cleaned code (`b090cf9`) as `soup-multi-lora-service` v7.
+
+## 9. `service-v7` Kaggle 2×T4 Verification & Arrival-Ceiling Analysis (`b090cf9`)
+
+Submission notebook version 7, solution commit `b090cf9` (cleaned unused `_pre_attn_single_impl`/`_post_attn_single_impl` split path). Manually executed on Kaggle 2×T4 (`local/service-v7/soup-multi-lora-service.ipynb`; note: CLI-pushed v7 was cancelled -> `KernelWorkerStatus.CANCEL_ACKNOWLEDGED`, so a clean `COMPLETE` Save/Push is required before the `2026-12-06 21:00 UTC+5` deadline).
+
+**Full open-seed stand.** Score **`1.911`** (`1.9111`), ready in **`57 s`**, `tiebreak_fast_p95 = 0.543` (`v6`: `0.546`), `186/186` jobs on time, all gates passed (`api: True`, `quality: True`, `isolation: True`, `all_four_scenarios: True`).
+
+| scenario | on time | gpu-h | ratio | vs `v6` (`5afe9ce`) | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 0.136 | 1.621 | 1.642 (`+3.1 s`) | 0.42 / 0.50 | 40 s (`v6`: 23 s) | −0.0026 / 0.0137 |
+| Burst | 56/56 | 0.154 | 3.166 | 3.167 (`+0.0 s`) | 0.44 / 0.47 | 237 s (`v6`: 267 s) | +0.0002 / 0.0169 |
+| Hetero | 30/30 | 0.188 | 1.240 | 1.240 (`−0.2 s`) | 0.49 / 0.57 | 85 s (`v6`: 86 s) | +0.0002 / 0.0457 |
+| Tiny | 60/60 | 0.095 | 2.095 | 2.131 (`+2.9 s`) | 0.59 / 0.63 | 45 s (`v6`: 44 s) | +0.0015 / 0.0706 |
+
+**Arrival-Schedule Ceiling (`stand_drive.py` + `dev-v10/stand-out/drive/drive.json`).**
+Because `stand_drive.py` submits jobs in real time at fixed arrival offsets (`arrival_s`) and `gpu_h = 2 * makespan_s / 3600`, no solution can beat the last job arrival time `max_arr`, even with a hypothetical `0 ms` GPU:
+
+| scenario | `max_arr` | ref makespan | `v10`/`v7` makespan | tail after `max_arr` | 0 ms GPU ceiling ratio | % of ceiling achieved |
+| --- | --- | --- | --- | --- | --- | --- |
+| Steady | 222.5 s | 395.3 s | 240.4 / ~243.9 s | 17.9–21.4 s | **1.777×** | 91–93% |
+| Burst | 275.0 s | 564.1 s | 277.2 / ~277.0 s | 2.0–2.2 s | **3.190×** | **99.2%** |
+| Hetero | 334.1 s | 420.2 s | 339.0 / ~338.8 s | 4.7–4.9 s | **1.258×** | **98.5%** |
+| Tiny | 156.2 s | 356.7 s | 172.2 / ~170.3 s | 14.1–16.0 s | **2.283×** | 91–93% |
+| **Total** | — | — | 1.912 / 1.911 | — | **2.0088** (0 ms!) | **~95.1%** |
+
+**Implications for next experiments (`dev-v11`+):**
+- `Burst` (`2.0–2.2 s` tail) and `Hetero` (`4.7–4.9 s` tail) are already pinned to the arrival horizon on the open seed.
+- Remaining open-seed upside lives in cutting the `Steady` (`18–21 s`) and `Tiny` (`14–16 s`) tails and lowering `tiebreak_fast_p95` (`0.543 → < 0.40`).
+- Hidden-seed upside (where Poisson load can run hotter) comes from raw T4 kernel speedups, eliminating CPU-GPU gaps, padding reduction, and tail-aware scheduling (`SRPT`/preemption vs `LRSF`).
