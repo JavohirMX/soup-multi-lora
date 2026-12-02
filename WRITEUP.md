@@ -2,16 +2,16 @@
 
 ## Result
 
-Open-seed harness on Kaggle 2×T4. Verified across `service-v6` (`5afe9ce`, **1.926**, `tiebreak_fast_p95 = 0.546`, ready in `54 s`) and `dev-v10` (`7f37f69`, **1.912**, `tiebreak_fast_p95 = 0.541`, `−81 s` GPU busy time, `49/51` GPU balance, `10.92 GB` peak VRAM, `219 s` Burst batch wait); promoted tidy cleanup as `soup-multi-lora-service` v7.
+Open-seed harness on Kaggle 2×T4. Verified across `service-v6` (`5afe9ce`, **1.926**, `tiebreak_fast_p95 = 0.546`, ready in `54 s`), `service-v7` (`b090cf9`, **1.911**, `tiebreak_fast_p95 = 0.543`, ready in `57 s`), and `dev-v12` (`99607f3`, **1.919**, **`tiebreak_fast_p95 = 0.527`**, ready in **`26 s`**, **`1,377.1 s`** GPU busy balanced **`49.9% / 50.1%`**, `213 s` Burst wait), plus `dev-v13` `SOUP_LORA_TILE_MAX=512` (`+8.6%` on `tiny_n8`) promoted into `soup-multi-lora-service` **v8**.
 
-Latest verified full-stand table (`dev-v10` config promoted into v7; `service-v6` scored `1.926` with `Burst` batch wait `267 s` and `11.61 GB` peak VRAM):
+Latest verified full-stand table (`dev-v12` config with `TritonChunkedCE(1024)` + fused `N<=3` QKV/GateUp LoRA; `v8` adds `SOUP_LORA_TILE_MAX=512`):
 
-**Score 1.912** (`service-v6`: **1.926**; pass threshold 1.2). API, quality, and isolation all passed. 186/186 jobs finished on time. Zero overflows across 5,721 optimizer steps, zero OOMs (`max_mem_gb = 10.92 GB`), and no round-2 isolation repeat finished suspiciously fast.
+**Score 1.919** (`service-v6`: **1.926**, `service-v7`: **1.911**; pass threshold 1.2). API, quality, and isolation all passed. 186/186 jobs finished on time (`95%+` of the `2.0088` open-seed 0 ms arrival-schedule ceiling). Zero overflows across 5,726 optimizer steps, zero OOMs (`max_mem_gb = 11.17 GB`), and no round-2 isolation repeat finished suspiciously fast.
 
-- Steady: 40/40, **1.645×** (`v6`: 1.642×), fast p50/p95 0.40/0.48, batch max wait 19 s, mean/max loss shift −0.0026/0.0135
-- Burst: 56/56, **3.165×** (`v6`: 3.167×), fast p50/p95 0.39/0.42, batch max wait **219 s** (`v6`: 267 s), mean/max loss shift +0.0002/0.0169
-- Mixed (hetero): 30/30, **1.240×** (`v6`: 1.240×), fast p50/p95 0.48/0.60, batch max wait 84 s, mean/max loss shift +0.0003/0.0460
-- Tiny: 60/60, **2.072×** (`v6`: 2.131×), fast p50/p95 0.63/0.66, batch max wait 51 s, mean/max loss shift +0.0016/0.0693
+- Steady: 40/40, **1.643×** (`240.7 s` vs `222.5 s` arrival end), fast p50/p95 **0.38/0.48**, batch max wait 21 s, mean/max loss shift −0.0027/0.0141
+- Burst: 56/56, **3.165×** (`277.2 s` vs `275.0 s` arrival end, 99.2% of arrival ceiling), fast p50/p95 **0.40/0.43**, batch max wait **213 s** (`v6`: 267 s), mean/max loss shift +0.0002/0.0169
+- Mixed (hetero): 30/30, **1.240×** (`338.7 s` vs `334.1 s` arrival end, 98.5% of arrival ceiling), fast p50/p95 **0.49/0.57**, batch max wait **78 s**, mean/max loss shift +0.0001/0.0454
+- Tiny: 60/60, **2.103×** (`169.6 s` vs `156.2 s` arrival end), fast p50/p95 0.61/0.64, batch max wait 46 s, mean/max loss shift +0.0014/0.0687
 
 ## How the service works
 
@@ -25,9 +25,9 @@ Each worker keeps one frozen **fp16** copy of `Qwen/Qwen3-0.6B` with fused `qkv_
 
 - Tokens of all rows are concatenated; rows of one adapter are contiguous per micro-batch, so every base linear runs without padding.
 - Pure-tensor norm, QK-norm+RoPE, and SwiGLU ops are compiled with `torch.compile(dynamic=True)` on CUDA (zero Python `Adapter` objects inside compiled regions, so zero graph breaks or adapter-count recompilations).
-- Each target linear adds `(α/r) · B(A x)` using fp16-cast slices of contiguous per-target `[n_layers, ...]` fp32 parameter slabs (`<= 14` optimizer tensors per adapter instead of 392). When `>= 4` adapters share short segments (`avg_seg_len <= 384`, e.g. Tiny), precomputed `_TileGroup` chunks run batched `torch.bmm` with fused QKV/GateUp `A-bmm`; long-segment multi-adapter batches (Steady/Burst) use zero-copy direct `F.linear` slices.
-- Attention scatters into a right-padded `[B, L]` tensor and uses causal SDPA (memory-efficient kernel on T4).
-- Cross-entropy is computed only at answer-token positions via `ChunkedCE` (`ce_chunk=256`), saving per-token `logsumexp` from forward so backward computes `exp(z - lse)` in place without materializing full `[N, vocab]` softmax buffers.
+- Each target linear adds `(α/r) · B(A x)` using fp16-cast slices of contiguous per-target `[n_layers, ...]` fp32 parameter slabs (`<= 14` optimizer tensors per adapter instead of 392). When `>= 4` adapters share short segments (`avg_seg_len <= 384`, e.g. Tiny), precomputed `_TileGroup` chunks (`tile_max=512`, fitting each adapter in 1 tile with zero `tile_seg` gather backward) run batched `torch.bmm` with fused QKV/GateUp `A-bmm`; `1–3` adapter batches (Steady/Burst) fuse QKV/GateUp `A` weights via `torch.cat` into a single `F.linear` per block.
+- Attention scatters into a right-padded `[B, L]` tensor and uses causal SDPA (`repeat_interleave` GQA on T4).
+- Cross-entropy is computed only at answer-token positions via `TritonChunkedCE` (`ce_chunk=1024` on CUDA fp16, PyTorch `ChunkedCE` fallback): built-in Triton kernels compute online `logsumexp` in forward and in-place fp16 probability gradients in backward without allocating `[chunk, vocab]` fp32 buffers (`1.83×` CE speedup).
 - Per-adapter fp32 AdamW (betas 0.9/0.999, eps 1e-8, weight decay 0.01, clip 1.0) with `INIT_SCALE=4096` and `GROWTH_INTERVAL=100` clean steps before doubling: zero overflows occurred across the full stand.
 
 Finished adapters are exported as PEFT `adapter_config.json` + `adapter_model.safetensors` as a two-file tar. Status and adapter endpoints require the job's own Bearer token; anything else returns 404.
@@ -56,9 +56,15 @@ Full open-seed harness on 2×T4 across our dev/service progression (`b06c825` v5
 | 10 | Gating tiled `torch.bmm` on short segments (`avg_seg_len <= 384`, `N >= 4`) beats applying it to long segments | `bench.py` `shared` (`v8` ungated vs `v9`/`v10` gated) + full stands | `shared n=4..24` jumped `2529–2812 → 2953–3080 tok/s` (`+17%`); `Burst` batch wait dropped `267 s → 219 s` | Confirmed |
 | 11 | Central pull-queue dispatch + idle-GPU work-stealing + round-robin tie-break (`_rr`) + LRSF batch order balance both GPUs and cut tails | Full 4-scenario stands (`v5` `1.821` → `v6` `1.926` / `v10` `1.912`) | 18–20 live migrations; GPU busy time balanced `805/677 s → 689/711 s` (`−81 s` total) | Confirmed |
 | 12 | Raising `MB_TOKENS` and `ITER_TOKENS` to `5120` (made feasible by `ce_chunk=256`) improves 2-job Steady packing | `bench.py` `mb` + `Steady/Tiny` sweep (`cfg-a-4096` vs `cfg-b-5120` in `local/dev-v10/`) | `5120` ran with `0` OOMs (`13.68 GB`), but Steady (`1.653×` vs `1.654×`) and Tiny (`2.104×` vs `2.107×`) did not beat `4096` | Rejected: `4096` stays optimal |
+| 13 | Built-in Triton in-place fp16 `TritonChunkedCE` (`ce_chunk=1024`) eliminates `[chunk, vocab]` fp32 logits HBM traffic | `bench.py` `kernels` (`dev-v11`) + `dev-v12` stand (`99607f3`) | `2048`-tok CE dropped `156.88 → 85.92 ms` (`1.83×`, `0.0` loss/grad diff, `1.73 GB`); full stand `1.919`, `fast_p95=0.527` | Confirmed |
+| 14 | Fusing QKV/GateUp `A` projections for `1–3` adapters speeds up `Steady`/`Burst`/`N=1` | `bench.py` `kernels` (`_FusedSingleForward`) + CPU parity test | `N=1 bs=1`: `167.2 → 160.6 ms` (`+4.1%`); `N=2 bs=8`: `1453 → 1418 ms` (`+2.5%`); param diff `0.00e+00` | Confirmed |
+| 15 | Asynchronous CPU prep / H2D stream overlap reduces idle GPU gaps | `bench.py` `profile` across 5 regimes (`dev-v11`) | `prep_ms` (`Batch` + H2D) was only `0.4–4.8 ms` (`0.2%–0.3%` of iter); `98.5%` is GPU compute | Rejected: gain too small |
+| 16 | Unpadded block-diagonal `SDPA` / `flex_attention` or `CUDAGraph` on `N=1` speeds up Hetero & Tiny | `bench.py` `kernels` (`dev-v11`, `dev-v13`) on T4 `sm_75` | `packed_bias` `697 vs 439 ms`; `flex_attention` OOM'd 64 KB SRAM; `CUDAGraph` `bs=2` `+7%` but reserved `876 MB` (`bs=1` capture invalidated) | Rejected |
+| 17 | Windowed length-grouped epoch batching (Rule 1.4) cuts padding while keeping validation loss parity | `bench.py` `pack_ab` (`12` jobs evaluated on GPU 1, `dev-v12`) | `len_exact_0.0` cut `pad_ratio` `1.592 → 1.039` and time `109.1 → 84.7 s` (`−22.4%`), **but** Burst 3-job mean Δ rose `+0.00653` (vs `−0.00085` random) | Rejected default (`−1.0`) to protect `0.01` quality gate |
+| 18 | Raising `_TileGroup` `SOUP_LORA_TILE_MAX` `128 → 512` eliminates per-layer `tile_seg` gather autograd on Tiny | `bench.py` `v13` (`tiny_n8`, `ba9df7a`) | `704.1 ms` (`2,687 tok/s`) → **`648.1 ms`** (`2,919 tok/s`, **`+8.6%`**) | Confirmed |
 
 Local CPU checks run on the final cleaned tree:
-- `HF_HUB_OFFLINE=1 uv run pytest -v`: 22 passed in `26.32s` (formatting parity with `soup_cli`, HF Qwen3+PEFT parity for `N=1`, `N=2`, and `N=4` batched `torch.bmm` LoRA, micro-batching and garbage-neighbour isolation, cross-GPU migration roundtrip `< 1e-6`, PEFT tar load, LRSF/EDF/steal/`fast_fill_to` scheduler tests).
+- `HF_HUB_OFFLINE=1 uv run pytest -v`: 23 passed (formatting parity with `soup_cli`, HF Qwen3+PEFT parity for `N=1`, `N=2` fused QKV/GateUp, and `N=4` batched `torch.bmm` LoRA, micro-batching and garbage-neighbour isolation, cross-GPU migration roundtrip `< 1e-6`, PEFT tar load, LRSF/EDF/steal/`fast_fill_to` scheduler tests, `SOUP_LEN_JITTER` step coverage).
 
 ## Third-party code and licences
 
@@ -67,7 +73,7 @@ Local CPU checks run on the final cleaned tree:
 | [soup-cli 0.78.0](https://pypi.org/project/soup-cli/) | Reference formatting / loss mask; harness evaluation | Apache-2.0 |
 | [Hugging Face transformers](https://github.com/huggingface/transformers) | Tokenizer, PEFT load path for quality checks | Apache-2.0 |
 | [Hugging Face PEFT](https://github.com/huggingface/peft) | Adapter export schema, `PeftModel.from_pretrained` | Apache-2.0 |
-| [PyTorch](https://github.com/pytorch/pytorch) | Training and TorchInductor compilation | BSD-style |
+| [PyTorch](https://github.com/pytorch/pytorch) / [Triton](https://github.com/triton-lang/triton) | Training, TorchInductor compilation, fused fp16 `ChunkedCE` kernels | BSD-style / MIT |
 | [FastAPI](https://github.com/fastapi/fastapi) / [Uvicorn](https://github.com/encode/uvicorn) | HTTP API | MIT |
 | [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) | Frozen base | Apache-2.0 |
 | Competition harness (`soup_ref.py`, `stand_*.py`) | Scoring only, not part of the service | As published with the brief |

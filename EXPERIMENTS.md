@@ -188,3 +188,31 @@ Because `stand_drive.py` submits jobs in real time at fixed arrival offsets (`ar
 - `Burst` (`2.0–2.2 s` tail) and `Hetero` (`4.7–4.9 s` tail) are already pinned to the arrival horizon on the open seed.
 - Remaining open-seed upside lives in cutting the `Steady` (`18–21 s`) and `Tiny` (`14–16 s`) tails and lowering `tiebreak_fast_p95` (`0.543 → < 0.40`).
 - Hidden-seed upside (where Poisson load can run hotter) comes from raw T4 kernel speedups, eliminating CPU-GPU gaps, padding reduction, and tail-aware scheduling (`SRPT`/preemption vs `LRSF`).
+
+## 10. Out-of-the-Box Profiling (`dev-v11`), Triton CE + Fused `N<=3` LoRA (`dev-v12`), and Tile Sizing (`dev-v13`)
+
+### `dev-v11` (`ed0216d`) — T4 Stage Anatomy & Kernel Probes (`local/dev-v11/bench.json`)
+
+- **Stage-by-stage breakdown (`sec_profile`)**: Host prep (`_microbatches` + `Batch` + H2D) was only **`0.2%–0.3%`** (`0.4 ms` on `tiny_n1_bs1` up to `4.8 ms` on `hetero_n4`); `Adapter.cast()` was `0.5–3.1 ms`. GPU `fwd + bwd` accounted for `98.5%` of iteration time (`tiny_n1_bs1`: `75.2 + 90.2 = 165.4 ms`, `tiny_n8`: `214.7 + 497.2 = 711.9 ms`, `steady_n1_bs8`: `233.0 + 341.6 = 574.6 ms`). Rejected background H2D prefetching as low-ROI complexity.
+- **Triton in-place `ChunkedCE` (`chunk=1024`)**: Built-in `triton 3.6.0` `_ce_fwd_lse_kernel` + `_ce_bwd_inplace_kernel` directly on fp16 logits (no `[chunk, 151936]` fp32 allocation) cut 2048-token CE fwd+bwd from **`156.88 ms` (`ce_chunk=256`) -> `85.92 ms` (`1.83×` faster)** with **`0.0` loss diff**, **`0.0` grad diff**, and `1.73 GB` peak VRAM. **Confirmed.**
+- **Fused `N <= 3` QKV/GateUp `F.linear`**: Cut `N=1 bs=1` `167.2 → 160.6 ms` (`+4.1%`) and `N=2 bs=8` `1453.0 → 1417.5 ms` (`+2.5%`), CPU parity diff `0.00e+00`. **Confirmed.**
+- **Attention & CUDA Graphs**: Packed `[1, H, T, D]` additive-bias SDPA (`697.24 ms`) was `1.59×` slower than padded `[B, L]` SDPA (`439.42 ms`); `flex_attention` failed T4's 64 KB SRAM limit. `CUDAGraph` on `N=1 bs=2` gave only `+7%` (`163.8 → 152.6 ms`) while locking `876 MB` in private pools. **Rejected.**
+
+### `dev-v12` (`99607f3`) — `pack_ab` + `tiny_lora` + `Steady/Tiny` Sweep + Full Stand (`local/dev-v12/`)
+
+- **Windowed length-grouped batching (`sec_pack_ab`, 12 jobs evaluated on GPU 1)**: `len_exact_0.0` dropped `pad_ratio` `1.592 → 1.039` and total train time **`109.08 s → 84.70 s` (`-22.4%`)**, `max_delta = 0.0093`, **but** raised Burst 3-job mean delta to `+0.00653` (vs `-0.00085` random; `len_jitter_0.15` had `mean_delta = +0.00458`, `+0.00795` on Tiny). Rejected as default (`SOUP_LEN_JITTER = -1.0`) to protect the `+0.010` scenario quality gate.
+- **`tiny_lora` (`N=8`)**: `(bmm_min=4, tile_max=128)` (`2,533 tok/s`) beat `(99, 128)` (`2,409 tok/s`) and `(4, 64)` (`2,081 tok/s`).
+- **`Steady + Tiny` Sweep (`suite.json`)**: `cfg-edf-4096` (`LRSF_SLACK=9999`) edged `cfg-triton-4096` (`LRSF=120`) on Tiny (`2.112×` vs `2.101×`, wait `40.0 s` vs `47.6 s`) and `fast p95` (`0.560` vs `0.581`), while `cfg-triton-4096` won combined `steady × tiny` geo-mean (`1.8641` vs `1.8633`).
+- **Full open-seed stand on `cfg-triton-4096` (`score.md`)**: Score **`1.919`** (`186/186` in SLA, all gates pass), **`tiebreak_fast_p95 = 0.527`** (best yet; `v6` `0.546`, `v7` `0.543`, `v10` `0.541`), ready in **`26 s`** (down from `54–57 s` after removing `_probe_gqa_efficient`). GPU 0/1 busy balanced **`686.9 s / 690.2 s` (`49.9% / 50.1%`)**, **`1,377.1 s`** total (`-23.4 s` vs `v10`), `0` overflows, `0` OOMs (`11.17 GB` peak), `18` migrations:
+  - Steady: `1.643×` (`240.7 s`, `0.38 / 0.48` p50/p95, `21 s` wait, `−0.0027 / 0.0141` loss)
+  - Burst: `3.165×` (`277.2 s`, `0.40 / 0.43`, **`213 s`** wait vs `267 s` in `v6`, `+0.0002 / 0.0169`)
+  - Hetero: `1.240×` (`338.7 s`, `0.49 / 0.57`, **`78 s`** wait, `+0.0001 / 0.0454`)
+  - Tiny: `2.103×` (`169.6 s`, `0.61 / 0.64`, `46 s` wait, `+0.0014 / 0.0687`)
+
+### `dev-v13` (`ba9df7a`) — Tile Max Sizing, CE Warps & `N=1` CUDA Graphs (`local/dev-v13/bench.json`)
+
+- **`SOUP_LORA_TILE_MAX`**: Raising `128 → 256 → 512` on `tiny_n8` improved throughput **`704.1 ms (2,687 tok/s) → 659.1 ms (2,870) → 648.1 ms (2,919 tok/s, +8.6%)`** by keeping `avg_seg_len <= 384` adapters as 1 tile each (`K == N`) and skipping `196` `index_select(tile_seg)` autograd nodes. **Confirmed -> default `512`.**
+- **`TritonChunkedCE` warps/block**: `(BLOCK=4096, warps=4)` (`92.83 ms`) beat `(4096, 8)` (`93.75 ms`) and `(8192, 8)` (`94.12 ms`). Keep `(4096, 4)`.
+- **Static-buffer `CUDAGraph` on `N=1` (`bs=1..2`)**: Failed capture due to PyTorch `AccumulateGrad` stream mismatch on dynamic worker adapters (`cudaErrorStreamCaptureInvalidated`); rejected.
+
+**Decision.** Promote `TritonChunkedCE(1024)` + `Fused N <= 3 QKV/GateUp` + `LORA_TILE_MAX=512` + `_probe_gqa_efficient` removal (with random epoch order preserved and `LRSF_SLACK=120`) as `soup-multi-lora-service` **v8** and run to **`COMPLETE`**.

@@ -21,7 +21,7 @@ TARGETS = ATTN + MLP
 
 LORA_BMM_MIN = int(os.environ.get("SOUP_LORA_BMM_MIN", "4"))
 LORA_BMM_MAX_AVG = int(os.environ.get("SOUP_LORA_BMM_MAX_AVG", "384"))
-LORA_TILE_MAX = int(os.environ.get("SOUP_LORA_TILE_MAX", "128"))
+LORA_TILE_MAX = int(os.environ.get("SOUP_LORA_TILE_MAX", "512"))
 
 
 def _rms_impl(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
