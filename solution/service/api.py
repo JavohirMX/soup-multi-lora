@@ -1,7 +1,7 @@
-"""HTTP API and the main-process scheduler.
+"""HTTP API and the main-process coordinator.
 
-The main process never touches a GPU: it validates and tokenizes jobs, places each one on the worker with the least
-remaining work and keeps every job's status in memory, so status polls are answered from a dict lookup.
+The main process validates and tokenizes jobs in parallel, holds unstarted jobs in central priority queues,
+dispatches them to workers on demand, and triggers idle-GPU work-stealing of paused batch jobs.
 """
 from __future__ import annotations
 
@@ -100,15 +100,18 @@ class Service:
     def __init__(self, model_path, devices):
         self.model_path, self.devices = model_path, devices
         self.jobs: dict[str, JobState] = {}
+        self.pending_fast: list[JobState] = []
+        self.pending_batch: list[JobState] = []
+        self.steal_inflight: float = 0.0
         self.lock = threading.Lock()
         self.ctx = mp.get_context("spawn")
         self.outbox = self.ctx.Queue()
         self.inboxes, self.procs = [], []
         self.ready = set()
         self.worker_stats = {}
-        self.counters = {"accepted": 0, "rejected": 0, "done": 0, "failed": 0, "restarts": 0}
+        self.counters = {"accepted": 0, "rejected": 0, "done": 0, "failed": 0, "restarts": 0, "migrations": 0}
         self.started = time.time()
-        self.tok_pool = ThreadPoolExecutor(1, thread_name_prefix="tok")
+        self.tok_pool = ThreadPoolExecutor(min(4, os.cpu_count() or 2), thread_name_prefix="tok")
         from transformers import AutoTokenizer
         from .formatting import Formatter
         self.formatter = Formatter(AutoTokenizer.from_pretrained(model_path))
@@ -136,11 +139,95 @@ class Service:
                         self.ready.discard(i)
                         orphans = [s for s in self.jobs.values() if s.worker == i and s.status in ("queued", "running")
                                    and s.spec is not None]
+                        for s in orphans:
+                            s.done_steps, s.status, s.worker = 0, "queued", None
+                            s.remaining_tokens = s.token_count
+                            if s.tier == "fast":
+                                self.pending_fast.append(s)
+                            else:
+                                self.pending_batch.append(s)
                     self.inboxes[i] = self.ctx.Queue()
                     self._spawn(i)
-                    for s in orphans:  # trained again from scratch on the new process
-                        s.done_steps, s.status = 0, "queued"
-                        self.inboxes[i].put(("job", s.spec))
+                    with self.lock:
+                        self._dispatch_locked()
+
+    def _worker_loads_locked(self):
+        n = len(self.devices)
+        fast_tok = [0] * n
+        batch_tok = [0] * n
+        batch_step_tok = [0] * n
+        fast_cnt = [0] * n
+        batch_cnt = [0] * n
+        stealable = [0] * n
+        for s in self.jobs.values():
+            w = s.worker
+            if w is None or s.status not in ("queued", "running"):
+                continue
+            if s.tier == "fast":
+                fast_tok[w] += s.remaining_tokens
+                fast_cnt[w] += 1
+            else:
+                batch_tok[w] += s.remaining_tokens
+                batch_step_tok[w] += s.token_count / max(s.total_steps, 1)
+                batch_cnt[w] += 1
+                if s.total_steps - s.done_steps >= 2:
+                    stealable[w] += 1
+        return fast_tok, batch_tok, batch_step_tok, fast_cnt, batch_cnt, stealable
+
+    def _pop_next_batch_locked(self, now: float) -> JobState:
+        if all(s.deadline - now > C.LRSF_SLACK for s in self.pending_batch):
+            idx = max(range(len(self.pending_batch)),
+                      key=lambda k: (self.pending_batch[k].total_steps, -self.pending_batch[k].deadline,
+                                     -self.pending_batch[k].arrival))
+        else:
+            idx = min(range(len(self.pending_batch)),
+                      key=lambda k: (self.pending_batch[k].deadline, self.pending_batch[k].arrival))
+        return self.pending_batch.pop(idx)
+
+    def _dispatch_locked(self):
+        if not self.ready:
+            return
+        fast_tok, batch_tok, batch_step_tok, fast_cnt, batch_cnt, stealable = self._worker_loads_locked()
+        ready_list = sorted(self.ready)
+
+        # 1. Fast jobs always dispatch immediately to the ready worker with least fast load
+        self.pending_fast.sort(key=lambda s: (s.deadline, s.arrival))
+        while self.pending_fast:
+            s = self.pending_fast.pop(0)
+            i = min(ready_list, key=lambda w: (fast_tok[w], batch_tok[w] + fast_tok[w]))
+            s.worker = i
+            fast_tok[i] += s.remaining_tokens
+            fast_cnt[i] += 1
+            self.inboxes[i].put(("job", s.spec))
+
+        # 2. Batch jobs pull on demand up to DISPATCH_CAP per-step tokens (or when a ready worker is idle)
+        now = time.time()
+        while self.pending_batch:
+            cands = [w for w in ready_list if fast_cnt[w] + batch_cnt[w] == 0
+                     or (fast_cnt[w] == 0 and batch_step_tok[w] < C.DISPATCH_CAP and batch_cnt[w] < 28)]
+            if not cands:
+                break
+            i = min(cands, key=lambda w: (fast_cnt[w] + batch_cnt[w] > 0, batch_step_tok[w], batch_tok[w]))
+            s = self._pop_next_batch_locked(now)
+            s.worker = i
+            batch_tok[i] += s.remaining_tokens
+            batch_step_tok[i] += s.token_count / max(s.total_steps, 1)
+            batch_cnt[i] += 1
+            if s.total_steps - s.done_steps >= 2:
+                stealable[i] += 1
+            self.inboxes[i].put(("job", s.spec))
+
+        # 3. Idle-GPU work-stealing when pending queues are empty
+        if (not self.pending_fast and not self.pending_batch and len(ready_list) > 1
+                and time.time() - self.steal_inflight > 1.0):
+            idle = [w for w in ready_list if fast_cnt[w] + batch_cnt[w] == 0]
+            if idle:
+                busy = [w for w in ready_list if (fast_cnt[w] + batch_cnt[w] >= 2) and stealable[w] >= 1]
+                if busy:
+                    src = max(busy, key=lambda w: (fast_cnt[w] > 0, batch_cnt[w], batch_tok[w]))
+                    dst = idle[0]
+                    self.steal_inflight = time.time()
+                    self.inboxes[src].put(("steal", dst))
 
     def _pump(self):
         while True:
@@ -148,9 +235,26 @@ class Service:
             with self.lock:
                 if kind == "ready":
                     self.ready.add(a)
+                    self._dispatch_locked()
                     continue
                 if kind == "stats":
                     self.worker_stats[a] = b
+                    continue
+                if kind == "idle":
+                    self._dispatch_locked()
+                    continue
+                if kind == "steal_none":
+                    self.steal_inflight = 0.0
+                    continue
+                if kind == "migrate":
+                    self.steal_inflight = 0.0
+                    s = self.jobs.get(a)
+                    if s is not None:
+                        dst = b["to"]
+                        s.worker = dst
+                        self.counters["migrations"] += 1
+                        self.inboxes[dst].put(("resume", b["payload"]))
+                    self._dispatch_locked()
                     continue
                 s = self.jobs.get(a)
                 if s is None:
@@ -163,6 +267,7 @@ class Service:
                     s.done_steps = b["done_steps"]
                     s.loss = b["loss"]
                     s.remaining_tokens = b.get("remaining_tokens", s.remaining_tokens)
+                    self._dispatch_locked()
                 elif kind == "done":
                     s.path, s.loss, s.done_steps = b["path"], b["loss"], b["done_steps"]
                     s.done_at = time.time()
@@ -172,11 +277,14 @@ class Service:
                     self.counters["done"] += 1
                     print(f"JOB done {s.id} gpu={s.worker} tier={s.tier} tokens={s.token_count} steps={s.done_steps}",
                           flush=True)
+                    self._dispatch_locked()
                 elif kind == "failed":
                     s.status = "failed"
+                    s.remaining_tokens = 0
                     s.spec = None
                     self.counters["failed"] += 1
                     print(f"job {a} failed: {b}", flush=True)
+                    self._dispatch_locked()
 
     def is_ready(self):
         return len(self.ready) == len(self.devices)
@@ -185,7 +293,6 @@ class Service:
         jid, token = uuid.uuid4().hex, secrets.token_urlsafe(24)
         now = time.time()
         s = JobState(jid, token, v, now)
-        # deadline in the POST response is our estimate; the harness ignores it (brief §4.4) but it must be present
         tokens_est = len(v["examples"]) * v["max_len"] * v["epochs"]
         if s.tier == "fast":
             s.deadline = now + max(C.FAST_MIN, 3 * estimate_baseline_s(s.total_steps, tokens_est))
@@ -205,26 +312,19 @@ class Service:
                     "alpha": v["alpha"], "targets": v["targets"], "lr": v["lr"], "epochs": v["epochs"],
                     "batch_size": v["batch_size"], "seed": v["seed"], "rows": rows}
             with self.lock:
-                i = self._place(s.tier)
-                s.worker, s.spec, s.remaining_tokens, s.token_count = i, spec, tokens, tokens
+                s.spec, s.remaining_tokens, s.token_count = spec, tokens, tokens
                 s.submitted_at = time.time()
-            print(f"JOB place {s.id} gpu={i} tier={s.tier} tokens={tokens} steps={s.total_steps}", flush=True)
-            self.inboxes[i].put(("job", spec))
+                if s.tier == "fast":
+                    self.pending_fast.append(s)
+                else:
+                    self.pending_batch.append(s)
+                self._dispatch_locked()
+            print(f"JOB prep {s.id} gpu={s.worker} tier={s.tier} tokens={tokens} steps={s.total_steps}", flush=True)
         except Exception:
             with self.lock:
                 s.status = "failed"
                 self.counters["failed"] += 1
             print(f"job {s.id} could not be prepared: {traceback.format_exc()}", flush=True)
-
-    def _place(self, tier):
-        """Least remaining work; for fast jobs, fewest queued fast tokens first."""
-        load = [[0, 0] for _ in self.devices]
-        for s in self.jobs.values():
-            if s.worker is not None and s.status in ("queued", "running"):
-                load[s.worker][0] += s.remaining_tokens if s.tier == "fast" else 0
-                load[s.worker][1] += s.remaining_tokens
-        key = (lambda i: (load[i][0], load[i][1])) if tier == "fast" else (lambda i: load[i][1])
-        return min(range(len(self.devices)), key=key)
 
     def stats(self):
         with self.lock:
@@ -233,6 +333,7 @@ class Service:
                 by[s.status] = by.get(s.status, 0) + 1
             return {"ready": self.is_ready(), "uptime_s": round(time.time() - self.started, 1),
                     "devices": self.devices, "jobs": by, "counters": dict(self.counters),
+                    "pending": {"fast": len(self.pending_fast), "batch": len(self.pending_batch)},
                     "workers": {str(k): v for k, v in self.worker_stats.items()}}
 
 

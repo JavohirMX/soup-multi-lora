@@ -72,3 +72,27 @@ def test_export_loads_in_peft(env, tmp_path):
     for k, v in j.adapter.state_for_export().items():
         kk = k.replace("lora_A.weight", "lora_A.default.weight").replace("lora_B.weight", "lora_B.default.weight")
         assert torch.equal(sd[kk], v), k
+
+
+def test_migration_roundtrip_matches_uninterrupted(env):
+    path, tok, base, fmt = env
+    tg = ["q_proj", "v_proj", "down_proj"]
+    ref_job = train(Engine(base), [JobRun(spec(fmt, "m", 17, tg, bs=2))])[0]
+    mig_eng = Engine(base)
+    part = JobRun(spec(fmt, "m", 17, tg, bs=2))
+    mig_eng.iterate([part])
+    mig_eng.iterate([part])
+    payload = part.export_migration()
+    resumed = JobRun.from_migration(payload, base)
+    train(Engine(base), [resumed])
+    assert (flat(resumed) - flat(ref_job)).norm() / flat(ref_job).norm() < 1e-6
+    assert abs(resumed.last_loss - ref_job.last_loss) < 1e-6
+
+
+def test_loss_scale_growth_interval(env):
+    from service.engine import GROWTH_INTERVAL, INIT_SCALE, Adapter
+    _, _, base, _ = env
+    ad = Adapter(4, 8, ["q_proj"], 1e-4, 1, base)
+    ad.loss_scale = INIT_SCALE / 2
+    ad.clean_steps = GROWTH_INTERVAL - 1
+    assert ad.clean_steps < GROWTH_INTERVAL

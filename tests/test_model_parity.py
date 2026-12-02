@@ -82,13 +82,49 @@ def test_packed_multi_adapter_matches_peft(setup):
         ref, grads = ref_loss_and_grads(hf, a, groups[slot], tg, r, alpha)
         assert abs(ours - ref) < 1e-4, (ours, ref)
         names = list(a.state_for_export())
-        ours_g = {}
-        for (li, t), p in a.A.items():
-            mod = "self_attn" if t in ("q_proj", "k_proj", "v_proj", "o_proj") else "mlp"
-            pre = f"base_model.model.model.layers.{li}.{mod}.{t}"
-            ours_g[f"{pre}.lora_A.weight"] = p.grad
-            ours_g[f"{pre}.lora_B.weight"] = a.B[li, t].grad
+        ours_g = a.grads_for_export()
         assert set(ours_g) == set(grads) == set(names)
         for k, g in grads.items():
             rel = (ours_g[k] - g).norm() / (g.norm() + 1e-12)
             assert rel < 1e-3, (k, float(rel))
+
+
+def test_batched_bmm_multi_adapter_matches_peft(setup):
+    """Exercise N=4 >= LORA_BMM_MIN with mixed ranks, target subsets, and multi-tile segments."""
+    path, tok, base, hf = setup
+    fmt = Formatter(tok)
+    enc = fmt.encode_many(ROWS, 64)
+    specs = [
+        (8, 16, ["q_proj", "v_proj"], 11),
+        (4, 8, ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"], 12),
+        (16, 32, ["q_proj", "k_proj", "v_proj", "o_proj"], 13),
+        (4, 8, ["q_proj", "v_proj", "down_proj"], 14),
+    ]
+    groups = {0: enc[:2], 1: [enc[2]], 2: [enc[3]], 3: [enc[4]]}
+    adapters = {}
+    for slot, (r, alpha, tg, seed) in enumerate(specs):
+        a = Adapter(r, alpha, tg, 1e-4, seed, base)
+        with torch.no_grad():
+            for k in a.B:
+                a.B[k].normal_(0, 0.02)
+        adapters[slot] = a
+    ntok = {s: sum(sum(1 for x in l[1:] if x != -100) for _, l in g) for s, g in groups.items()}
+    rows = [(s, i, l) for s in range(len(specs)) for i, l in groups[s]]
+    fwd = Forward(base, ce_chunk=3)
+    for a in adapters.values():
+        a.cast()
+    bt = Batch(rows, {s: 1.0 / ntok[s] for s in ntok}, adapters, torch.device("cpu"))
+    assert len(bt.target_group["q_proj"].adapters) == 4
+    losses = fwd.token_losses(bt)
+    (losses * bt.wts).sum().backward()
+    for slot, (r, alpha, tg, _) in enumerate(specs):
+        ours = sum(float(x) for x, s in zip(losses.detach(), bt.slot_of_pred) if s == slot) / ntok[slot]
+        a = adapters[slot]
+        a.uncast()
+        ref, grads = ref_loss_and_grads(hf, a, groups[slot], tg, r, alpha)
+        assert abs(ours - ref) < 1e-4, (slot, ours, ref)
+        ours_g = a.grads_for_export()
+        assert set(ours_g) == set(grads)
+        for k, g in grads.items():
+            rel = (ours_g[k] - g).norm() / (g.norm() + 1e-12)
+            assert rel < 1e-3, (slot, k, float(rel))

@@ -74,6 +74,17 @@ Dev notebook version 6, commit `c4ae4e7`. Files: `local/sweep-gap/`. Every run w
 
 ## 5. Compile bench and a full stand at fill 2048
 
-Not run yet. The packed step is already about 2,500–3,000 tokens/s, and Steady's 245.7 s finish did not move when the schedule changed, so the next probe compiles that packed step and measures tokens/s. The service stays eager. A second probe in the same notebook runs the full open-seed harness at `SOUP_BATCH_FILL=2048` (gap 0), which is the setting that brought Tiny from 184.6 s to 175.5 s. If Tiny were 2.032× and the other three scenarios stayed at the locked numbers, the score would be about 1.840 instead of 1.821. Burst and Mixed have not been run with that fill. A fast p95 past 3× baseline can miss the deadline on a larger fast job and zero the score.
+Dev notebook at commit `44b0f9e`. Files: `local/probes-5/`.
 
-**Decision.** Pending. Version 5 stays the judged run either way.
+**Compile bench (`torch.compile(fwd.hidden, dynamic=True)`).** Speedup at packed steps: `n=1` `3173 -> 3717 tok/s` (`1.17×`, warmup `233 s`, peak `9.75 -> 7.35 GB`), `n=2` `2841 -> 3498 tok/s` (`1.23×`, warmup `398 s`), `n=4` `2526 -> 3410 tok/s` (`1.35×`, warmup `482 s`), `n=16` `2686 -> 3450 tok/s` (`1.28×`), `n=24` `2675 -> 3477 tok/s` (`1.30×`). At `n=8`, Inductor hit recompilation limits on the Python segment loop and fell to `261 tok/s` (`0.097×`). Conclusion: compiling `fwd.hidden` directly is too slow to warm up within 300 s and fragile across adapter counts; only pure-tensor base ops (RMSNorm, QK-norm+RoPE, SiLU-mul) should be compiled.
+
+**Full stand at `SOUP_BATCH_FILL=2048`, `SOUP_BATCH_GAP=0`.** Score **1.865** (all gates passed: API, quality, isolation, 186/186 on time), tie-break mean fast p95 **1.823**.
+
+| scenario | on time | ratio | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 1.597 | 0.58 / 1.15 | 30 s | −0.0027 / 0.0133 |
+| Burst | 56/56 | 2.985 | 1.35 / 1.74 | 294 s | +0.0002 / 0.0169 |
+| Hetero | 30/30 | 1.216 | 1.09 / 1.66 | 98 s | −0.0002 / 0.0451 |
+| Tiny | 60/60 | 2.087 | 1.21 / 2.75 | 47 s | +0.0013 / 0.0688 |
+
+**Decision.** Do not promote `fill=2048`: Tiny `fast_p95 = 2.75` is too close to the `3.0×` fast deadline cap for a hidden seed. Version 5 remains the locked submission while we test engine + scheduler improvements (fused base projections, compiled pure-tensor ops, batched multi-LoRA, contiguous adapter slabs, `INIT_SCALE=4096`, aligned `MB_TOKENS=ITER_TOKENS=4096`, central pull-queue + work-stealing, and slack-aware LRSF) with `fill=0`.

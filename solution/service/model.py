@@ -1,10 +1,9 @@
-"""Frozen Qwen3 base with a packed multi-adapter LoRA forward.
+"""Frozen Qwen3 base with fused projections, compiled base ops, and batched multi-adapter LoRA.
 
-Tokens of all rows in a micro-batch are packed into one [T, hidden] tensor, rows of one adapter contiguous, so every
-linear layer (the bulk of the FLOPs) runs without padding and each adapter's LoRA runs on its own token range.
-Only attention scatters the tokens into a right-padded [B, L] layout: with a causal mask, padding at the end of a row
-is never attended to by that row's real tokens, so no padding mask is needed and the memory-efficient SDPA kernel
-(the one that runs on T4) is used.
+Tokens of all rows in a micro-batch are packed into one [T, hidden] tensor with rows of one adapter contiguous.
+Base qkv and gate_up projections are fused at load time; base norms, RoPE, and SwiGLU are pure-tensor ops
+compiled on CUDA with dynamic shapes; multi-adapter LoRA runs directly for 1-2 adapters or via tiled
+torch.bmm for >= 3 active adapters; attention uses zero-copy GQA when supported by efficient SDPA on T4.
 """
 from __future__ import annotations
 
@@ -20,6 +19,55 @@ ATTN = ("q_proj", "k_proj", "v_proj", "o_proj")
 MLP = ("gate_proj", "up_proj", "down_proj")
 TARGETS = ATTN + MLP
 
+LORA_BMM_MIN = int(os.environ.get("SOUP_LORA_BMM_MIN", "3"))
+LORA_TILE_MAX = int(os.environ.get("SOUP_LORA_TILE_MAX", "128"))
+
+
+def _rms_impl(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    dt = x.dtype
+    xf = x.float()
+    xf = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    return w * xf.to(dt)
+
+
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    h = x.shape[-1] // 2
+    return torch.cat((-x[..., h:], x[..., :h]), dim=-1)
+
+
+def _qk_norm_rope_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    q_norm: torch.Tensor,
+    k_norm: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    qn = _rms_impl(q, q_norm, eps)
+    kn = _rms_impl(k, k_norm, eps)
+    return qn * cos + _rotate_half(qn) * sin, kn * cos + _rotate_half(kn) * sin
+
+
+def _silu_mul_impl(gu: torch.Tensor) -> torch.Tensor:
+    g, u = gu.chunk(2, dim=-1)
+    return F.silu(g) * u
+
+
+def _probe_gqa_efficient(device: torch.device, dtype: torch.dtype, n_heads: int, n_kv: int, head_dim: int) -> bool:
+    if device.type != "cuda" or os.environ.get("SOUP_ENABLE_GQA", "1") == "0":
+        return False
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        q = torch.empty((1, n_heads, 8, head_dim), device=device, dtype=dtype)
+        k = torch.empty((1, n_kv, 8, head_dim), device=device, dtype=dtype)
+        v = torch.empty((1, n_kv, 8, head_dim), device=device, dtype=dtype)
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        return True
+    except Exception:
+        return False
+
 
 class Base:
     def __init__(self, path: str, device: torch.device, dtype: torch.dtype):
@@ -30,6 +78,8 @@ class Base:
         self.n_heads = cfg["num_attention_heads"]
         self.n_kv = cfg["num_key_value_heads"]
         self.head_dim = cfg.get("head_dim") or self.hidden // self.n_heads
+        self.q_dim = self.n_heads * self.head_dim
+        self.kv_dim = self.n_kv * self.head_dim
         self.eps = cfg["rms_norm_eps"]
         theta = cfg.get("rope_theta") or (cfg.get("rope_parameters") or {}).get("rope_theta", 1e6)
         sd = load_file(os.path.join(path, "model.safetensors"))
@@ -38,33 +88,90 @@ class Base:
         self.lm_head = self.embed if cfg.get("tie_word_embeddings", False) or "lm_head.weight" not in sd \
             else w("lm_head.weight")
         self.norm = w("model.norm.weight")
+        self.shapes = {}
         self.layers = []
         for i in range(self.n_layers):
             p = f"model.layers.{i}."
+            qp = w(p + "self_attn.q_proj.weight")
+            kp = w(p + "self_attn.k_proj.weight")
+            vp = w(p + "self_attn.v_proj.weight")
+            op = w(p + "self_attn.o_proj.weight")
+            gp = w(p + "mlp.gate_proj.weight")
+            up = w(p + "mlp.up_proj.weight")
+            dp = w(p + "mlp.down_proj.weight")
+            if i == 0:
+                self.shapes = {
+                    "q_proj": tuple(qp.shape), "k_proj": tuple(kp.shape),
+                    "v_proj": tuple(vp.shape), "o_proj": tuple(op.shape),
+                    "gate_proj": tuple(gp.shape), "up_proj": tuple(up.shape),
+                    "down_proj": tuple(dp.shape),
+                }
             self.layers.append({
-                "in_norm": w(p + "input_layernorm.weight"), "post_norm": w(p + "post_attention_layernorm.weight"),
-                "q_norm": w(p + "self_attn.q_norm.weight"), "k_norm": w(p + "self_attn.k_norm.weight"),
-                **{t: w(p + f"self_attn.{t}.weight") for t in ATTN}, **{t: w(p + f"mlp.{t}.weight") for t in MLP}})
+                "in_norm": w(p + "input_layernorm.weight"),
+                "post_norm": w(p + "post_attention_layernorm.weight"),
+                "q_norm": w(p + "self_attn.q_norm.weight"),
+                "k_norm": w(p + "self_attn.k_norm.weight"),
+                "qkv_proj": torch.cat([qp, kp, vp], dim=0),
+                "o_proj": op,
+                "gate_up_proj": torch.cat([gp, up], dim=0),
+                "down_proj": dp,
+            })
         del sd
-        self.shapes = {t: tuple(self.layers[0][t].shape) for t in TARGETS}  # (out, in)
         inv = 1.0 / (theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim))
         self.max_pos = 8192
         f = torch.outer(torch.arange(self.max_pos, dtype=torch.float32), inv)
         emb = torch.cat([f, f], dim=-1)
         self.cos = emb.cos().to(device=device, dtype=dtype)
         self.sin = emb.sin().to(device=device, dtype=dtype)
+        self.use_gqa = _probe_gqa_efficient(device, dtype, self.n_heads, self.n_kv, self.head_dim)
 
 
-def rms(x, w, eps):
-    dt = x.dtype
-    x = x.float()
-    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
-    return w * x.to(dt)
+class _TileGroup:
+    """Precomputed gather/scatter plan for batched multi-LoRA over a subset of segments."""
+    __slots__ = ("K", "M", "r_max", "all_cover", "gather_idx", "gather_back", "scatter_src", "scatter_dst",
+                 "seg_slice", "tile_seg", "adapters")
 
+    def __init__(self, segs: list[tuple[int, int, object]], T: int, device: torch.device):
+        self.adapters = [a for _, _, a in segs]
+        self.r_max = max(a.r for a in self.adapters)
+        max_len = max(e - s for s, e, _ in segs)
+        tile_m = min(LORA_TILE_MAX, max_len)
+        tile_m = max(16, ((tile_m + 15) // 16) * 16)
+        self.M = tile_m
 
-def rotate_half(x):
-    h = x.shape[-1] // 2
-    return torch.cat((-x[..., h:], x[..., :h]), dim=-1)
+        gather_list = []
+        tile_seg = []
+        scatter_src = []
+        scatter_dst = []
+        k = 0
+        for seg_idx, (s, e, _) in enumerate(segs):
+            for p in range(s, e, tile_m):
+                end = min(p + tile_m, e)
+                cnt = end - p
+                base = k * tile_m
+                gather_list.extend(range(p, end))
+                if cnt < tile_m:
+                    gather_list.extend([T] * (tile_m - cnt))
+                scatter_src.extend(range(base, base + cnt))
+                scatter_dst.extend(range(p, end))
+                tile_seg.append(seg_idx)
+                k += 1
+
+        self.K = k
+        self.gather_idx = torch.tensor(gather_list, dtype=torch.long, device=device)
+        self.tile_seg = torch.tensor(tile_seg, dtype=torch.long, device=device)
+        self.all_cover = len(scatter_dst) == T and scatter_dst == list(range(T))
+        if self.all_cover:
+            self.gather_back = torch.tensor(scatter_src, dtype=torch.long, device=device)
+            self.scatter_src = self.scatter_dst = None
+        else:
+            self.gather_back = None
+            self.scatter_src = torch.tensor(scatter_src, dtype=torch.long, device=device)
+            self.scatter_dst = torch.tensor(scatter_dst, dtype=torch.long, device=device)
+
+    def pack_x(self, x: torch.Tensor) -> torch.Tensor:
+        xz = F.pad(x, (0, 0, 0, 1))
+        return xz.index_select(0, self.gather_idx).view(self.K, self.M, x.shape[1])
 
 
 class Batch:
@@ -78,19 +185,23 @@ class Batch:
         t = 0
         for b, (slot, x, lab) in enumerate(rows):
             n = len(x)
-            if self.segments and self.segments[-1][2] is adapters[slot]:
-                s, _, a = self.segments[-1]
-                self.segments[-1] = (s, t + n, a)
+            ad = adapters[slot]
+            if self.segments and self.segments[-1][2] is ad:
+                s, _, _ = self.segments[-1]
+                self.segments[-1] = (s, t + n, ad)
             else:
-                self.segments.append((t, t + n, adapters[slot]))
+                self.segments.append((t, t + n, ad))
             ids.extend(x)
             pos.extend(range(n))
-            flat.extend(range(b * L, b * L + n))
+            base = b * L
+            flat.extend(range(base, base + n))
+            w = weight_of[slot]
             for j in range(n - 1):
-                if lab[j + 1] != -100:
+                y_tok = lab[j + 1]
+                if y_tok != -100:
                     pred.append(t + j)
-                    tgt.append(lab[j + 1])
-                    wts.append(weight_of[slot])
+                    tgt.append(y_tok)
+                    wts.append(w)
                     slot_of_pred.append(slot)
             t += n
         self.B, self.L, self.T = len(rows), L, t
@@ -103,80 +214,206 @@ class Batch:
         self.wts = torch.tensor(wts, dtype=torch.float32, device=dev)
         self.slot_of_pred = slot_of_pred
 
+        # Prebuild per-target LoRA plans once per micro-batch (avoiding per-layer Python overhead)
+        self.target_segs: dict[str, list[tuple[int, int, object]]] = {}
+        self.target_group: dict[str, _TileGroup] = {}
+        group_cache: dict[tuple[int, ...], _TileGroup] = {}
+        for name in TARGETS:
+            act = [(s, e, a) for s, e, a in self.segments if name in a.targets]
+            self.target_segs[name] = act
+            if len(act) >= LORA_BMM_MIN:
+                key = tuple(id(a) for _, _, a in act)
+                grp = group_cache.get(key)
+                if grp is None:
+                    grp = _TileGroup(act, t, dev)
+                    group_cache[key] = grp
+                self.target_group[name] = grp
+
 
 class ChunkedCE(torch.autograd.Function):
-    """Per-token cross entropy of h @ W^T without keeping the [N, vocab] logits: the backward recomputes them chunk by
-    chunk. W is frozen, so only the gradient with respect to h is produced."""
+    """Per-token cross entropy of h @ W^T without keeping [N, vocab] logits in HBM.
+
+    Saves per-token logsumexp in forward so backward computes softmax(z) = exp(z - lse) in place
+    without a second logsumexp/max/sum reduction or a separate [chunk, vocab] softmax buffer.
+    """
 
     @staticmethod
     def forward(ctx, h, W, tgt, chunk):
-        out = torch.empty(h.shape[0], dtype=torch.float32, device=h.device)
-        for s in range(0, h.shape[0], chunk):
-            lg = (h[s:s + chunk] @ W.t()).float()
-            out[s:s + chunk] = torch.logsumexp(lg, -1) - lg.gather(1, tgt[s:s + chunk, None]).squeeze(1)
-        ctx.save_for_backward(h, W, tgt)
+        n = h.shape[0]
+        out = torch.empty(n, dtype=torch.float32, device=h.device)
+        lse = torch.empty(n, dtype=torch.float32, device=h.device)
+        for s in range(0, n, chunk):
+            e = min(s + chunk, n)
+            lg = (h[s:e] @ W.t()).float()
+            lse_s = torch.logsumexp(lg, -1)
+            lse[s:e] = lse_s
+            out[s:e] = lse_s - lg.gather(1, tgt[s:e, None]).squeeze(1)
+        ctx.save_for_backward(h, W, tgt, lse)
         ctx.chunk = chunk
         return out
 
     @staticmethod
     def backward(ctx, g):
-        h, W, tgt = ctx.saved_tensors
+        h, W, tgt, lse = ctx.saved_tensors
+        n = h.shape[0]
         gh = torch.empty_like(h)
-        for s in range(0, h.shape[0], ctx.chunk):
-            p = torch.softmax((h[s:s + ctx.chunk] @ W.t()).float(), -1)
-            p[torch.arange(p.shape[0], device=p.device), tgt[s:s + ctx.chunk]] -= 1.0
-            p.mul_(g[s:s + ctx.chunk, None])
-            gh[s:s + ctx.chunk] = p.to(h.dtype) @ W
+        for s in range(0, n, ctx.chunk):
+            e = min(s + ctx.chunk, n)
+            p = (h[s:e] @ W.t()).float()
+            p.sub_(lse[s:e, None]).exp_()
+            rows = torch.arange(e - s, device=p.device)
+            p[rows, tgt[s:e]] -= 1.0
+            p.mul_(g[s:e, None])
+            gh[s:e] = p.to(h.dtype) @ W
         return gh, None, None, None
 
 
 class Forward:
-    def __init__(self, base: Base, ce_chunk=1024, grad_ckpt=False):
+    def __init__(self, base: Base, ce_chunk=512, grad_ckpt=False):
         self.m, self.ce_chunk, self.grad_ckpt = base, ce_chunk, grad_ckpt
+        use_compile = base.device.type == "cuda" and os.environ.get("SOUP_COMPILE", "1") != "0"
+        if use_compile:
+            self._rms = torch.compile(_rms_impl, dynamic=True)
+            self._qk_rope = torch.compile(_qk_norm_rope_impl, dynamic=True)
+            self._silu_mul = torch.compile(_silu_mul_impl, dynamic=True)
+        else:
+            self._rms = _rms_impl
+            self._qk_rope = _qk_norm_rope_impl
+            self._silu_mul = _silu_mul_impl
 
-    def _lin(self, x, li, name, segs, W):
-        y = F.linear(x, W)
-        pieces, any_lora = [], False
-        for s, e, a in segs:
+    def _lora_delta(self, x: torch.Tensor, li: int, name: str, bt: Batch, x_tile_cache: dict) -> torch.Tensor | None:
+        act = bt.target_segs[name]
+        if not act:
+            return None
+        if len(act) == 1:
+            s, e, a = act[0]
             ab = a.half_weights(li, name)
             if ab is None:
-                pieces.append(None)
-                continue
-            any_lora = True
+                return None
+            if s == 0 and e == bt.T:
+                return F.linear(F.linear(x, ab[0]), ab[1])
+            d = F.linear(F.linear(x[s:e], ab[0]), ab[1])
+            return F.pad(d, (0, 0, s, bt.T - e))
+        grp = bt.target_group.get(name)
+        if grp is not None:
+            key = id(grp)
+            x_tile = x_tile_cache.get(key)
+            if x_tile is None:
+                x_tile = grp.pack_x(x)
+                x_tile_cache[key] = x_tile
+            A_all, B_all = self._get_stacked_ab(bt, name, grp)
+            A_k, B_k = A_all[li], B_all[li]
+            d = torch.bmm(torch.bmm(x_tile, A_k), B_k).view(grp.K * grp.M, -1)
+            if grp.all_cover:
+                return d.index_select(0, grp.gather_back)
+            out = x.new_zeros(bt.T, d.shape[1])
+            return out.index_add(0, grp.scatter_dst, d.index_select(0, grp.scatter_src))
+        # len(act) == 2 (below LORA_BMM_MIN)
+        if len(bt.segments) == 2 and len(act) == 2:
+            pieces = [F.linear(F.linear(x[s:e], a.half_weights(li, name)[0]), a.half_weights(li, name)[1])
+                      for s, e, a in act]
+            return torch.cat(pieces, dim=0)
+        out_dim = act[0][2].half_weights(li, name)[1].shape[0]
+        pieces, pos = [], 0
+        for s, e, a in act:
+            if s > pos:
+                pieces.append(x.new_zeros(s - pos, out_dim))
+            ab = a.half_weights(li, name)
             pieces.append(F.linear(F.linear(x[s:e], ab[0]), ab[1]))
-        if not any_lora:
-            return y
-        out = y.shape[1]
-        delta = [p if p is not None else y.new_zeros(e - s, out) for p, (s, e, _) in zip(pieces, segs)]
-        return y + (delta[0] if len(delta) == 1 else torch.cat(delta, 0))
+            pos = e
+        if pos < bt.T:
+            pieces.append(x.new_zeros(bt.T - pos, out_dim))
+        return torch.cat(pieces, dim=0)
+
+    def _get_stacked_ab(self, bt: Batch, name: str, grp: _TileGroup) -> tuple[torch.Tensor, torch.Tensor]:
+        cache = getattr(bt, "_ab_cache", None)
+        if cache is None:
+            cache = {}
+            bt._ab_cache = cache
+        hit = cache.get(name)
+        if hit is not None:
+            return hit
+        r_max = grp.r_max
+        a_list, b_list = [], []
+        for a in grp.adapters:
+            aw, bw = a.half_slab(name)  # (L, r, in), (L, out, r)
+            at = aw.transpose(1, 2)     # (L, in, r)
+            bt_w = bw.transpose(1, 2)   # (L, r, out)
+            if a.r < r_max:
+                pad_r = r_max - a.r
+                at = F.pad(at, (0, pad_r))
+                bt_w = F.pad(bt_w, (0, 0, 0, pad_r))
+            a_list.append(at)
+            b_list.append(bt_w)
+        # (L, N_seg, in, r_max) and (L, N_seg, r_max, out)
+        A_seg = torch.stack(a_list, dim=1)
+        B_seg = torch.stack(b_list, dim=1)
+        if grp.K != len(grp.adapters):
+            A_seg = A_seg.index_select(1, grp.tile_seg)
+            B_seg = B_seg.index_select(1, grp.tile_seg)
+        cache[name] = (A_seg, B_seg)
+        return A_seg, B_seg
+
+    def _apply_fused_qkv_lora(self, qkv: torch.Tensor, x: torch.Tensor, li: int, bt: Batch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        m = self.m
+        q, k, v = qkv.split([m.q_dim, m.kv_dim, m.kv_dim], dim=-1)
+        x_tile_cache = {}
+        dq = self._lora_delta(x, li, "q_proj", bt, x_tile_cache)
+        dk = self._lora_delta(x, li, "k_proj", bt, x_tile_cache)
+        dv = self._lora_delta(x, li, "v_proj", bt, x_tile_cache)
+        if dq is not None:
+            q = q + dq
+        if dk is not None:
+            k = k + dk
+        if dv is not None:
+            v = v + dv
+        return q, k, v
+
+    def _apply_fused_gu_lora(self, gu: torch.Tensor, x: torch.Tensor, li: int, bt: Batch) -> torch.Tensor:
+        x_tile_cache = {}
+        dg = self._lora_delta(x, li, "gate_proj", bt, x_tile_cache)
+        du = self._lora_delta(x, li, "up_proj", bt, x_tile_cache)
+        if dg is None and du is None:
+            return gu
+        g, u = gu.chunk(2, dim=-1)
+        if dg is not None:
+            g = g + dg
+        if du is not None:
+            u = u + du
+        return torch.cat([g, u], dim=-1)
+
+    def _lin(self, x: torch.Tensor, li: int, name: str, bt: Batch, W: torch.Tensor) -> torch.Tensor:
+        y = F.linear(x, W)
+        d = self._lora_delta(x, li, name, bt, {})
+        return y if d is None else y + d
 
     def _layer(self, h, li, bt: Batch):
         m, P = self.m, self.m.layers[li]
-        segs, T = bt.segments, bt.T
-        x = rms(h, P["in_norm"], m.eps)
-        q = self._lin(x, li, "q_proj", segs, P["q_proj"]).view(T, m.n_heads, m.head_dim)
-        k = self._lin(x, li, "k_proj", segs, P["k_proj"]).view(T, m.n_kv, m.head_dim)
-        v = self._lin(x, li, "v_proj", segs, P["v_proj"]).view(T, m.n_kv, m.head_dim)
-        q, k = rms(q, P["q_norm"], m.eps), rms(k, P["k_norm"], m.eps)
+        T = bt.T
+        x = self._rms(h, P["in_norm"], m.eps)
+        qkv = F.linear(x, P["qkv_proj"])
+        q, k, v = self._apply_fused_qkv_lora(qkv, x, li, bt)
+        q = q.view(T, m.n_heads, m.head_dim)
+        k = k.view(T, m.n_kv, m.head_dim)
+        v = v.view(T, m.n_kv, m.head_dim)
         cos, sin = m.cos[bt.pos][:, None, :], m.sin[bt.pos][:, None, :]
-        q = q * cos + rotate_half(q) * sin
-        k = k * cos + rotate_half(k) * sin
-        rep = m.n_heads // m.n_kv
-        k = k.repeat_interleave(rep, dim=1)
-        v = v.repeat_interleave(rep, dim=1)
+        q, k = self._qk_rope(q, k, P["q_norm"], P["k_norm"], cos, sin, m.eps)
+        if not m.use_gqa:
+            rep = m.n_heads // m.n_kv
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
         BL = bt.B * bt.L
 
         def pad(z):
             zp = z.new_zeros(BL, z.shape[1], z.shape[2]).index_copy(0, bt.flat, z)
             return zp.view(bt.B, bt.L, z.shape[1], z.shape[2]).transpose(1, 2)
 
-        o = F.scaled_dot_product_attention(pad(q), pad(k), pad(v), is_causal=True)
-        o = o.transpose(1, 2).reshape(BL, m.n_heads * m.head_dim).index_select(0, bt.flat)
-        h = h + self._lin(o, li, "o_proj", segs, P["o_proj"])
-        x = rms(h, P["post_norm"], m.eps)
-        g = self._lin(x, li, "gate_proj", segs, P["gate_proj"])
-        u = self._lin(x, li, "up_proj", segs, P["up_proj"])
-        return h + self._lin(F.silu(g) * u, li, "down_proj", segs, P["down_proj"])
+        o = F.scaled_dot_product_attention(pad(q), pad(k), pad(v), is_causal=True, enable_gqa=m.use_gqa)
+        o = o.transpose(1, 2).reshape(BL, m.q_dim).index_select(0, bt.flat)
+        h = h + self._lin(o, li, "o_proj", bt, P["o_proj"])
+        x = self._rms(h, P["post_norm"], m.eps)
+        gu = self._apply_fused_gu_lora(F.linear(x, P["gate_up_proj"]), x, li, bt)
+        return h + self._lin(self._silu_mul(gu), li, "down_proj", bt, P["down_proj"])
 
     def hidden(self, bt: Batch):
         h = F.embedding(bt.ids, self.m.embed)
@@ -185,7 +422,7 @@ class Forward:
                 h = checkpoint(self._layer, h, li, bt, use_reentrant=False)
             else:
                 h = self._layer(h, li, bt)
-        return rms(h, self.m.norm, self.m.eps)
+        return self._rms(h, self.m.norm, self.m.eps)
 
     def token_losses(self, bt: Batch):
         """Per answer-token loss (fp32), aligned with bt.pred / bt.tgt / bt.wts."""

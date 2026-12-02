@@ -1,13 +1,13 @@
 """Shared training step of many LoRA adapters over one frozen base.
 
-An iteration takes the next optimizer step of every selected job, packs all their rows into micro-batches, runs one
-backward per micro-batch and then steps each adapter on its own. Adapter parameters are disjoint and every row only
-reaches its own adapter, so the gradient each adapter receives is exactly the gradient of its own step loss:
-sum over its answer tokens / their count over the whole step (micro-batching does not change it).
+Each Adapter packs its weights across all layers into contiguous per-target slabs [n_layers, ...], cutting
+cast/unscale/clip/AdamW launches by ~28x. Micro-batches are bucketed by sequence length before slicing
+(then sorted by adapter slot inside each micro-batch) to cut attention padding in heterogeneous runs.
 """
 from __future__ import annotations
 
 import math
+import os
 import random
 import time
 
@@ -15,41 +15,85 @@ import torch
 
 from .model import TARGETS, Base, Batch, Forward
 
-INIT_SCALE = 2.0 ** 16
+INIT_SCALE = float(os.environ.get("SOUP_INIT_SCALE", "4096.0"))
+GROWTH_INTERVAL = int(os.environ.get("SOUP_GROWTH_INTERVAL", "100"))
+LEN_BUCKET_SIZE = 128
+
+
+def _move_opt_state_to_cpu(state: dict) -> dict:
+    out = {}
+    for k, v in state.items():
+        if isinstance(v, torch.Tensor):
+            out[k] = (v.detach().cpu().clone(), v.device.type)
+        else:
+            out[k] = (v, None)
+    return out
 
 
 class Adapter:
-    def __init__(self, r, alpha, targets, lr, seed, base: Base):
+    def __init__(self, r, alpha, targets, lr, seed, base: Base, _empty=False):
         self.r, self.alpha, self.targets = r, alpha, set(targets)
         self.scale = alpha / r
+        self.lr = lr
         self.dtype = base.dtype
-        g = torch.Generator().manual_seed(seed)
-        self.A, self.B, self.params = {}, {}, []
+        self.n_layers = base.n_layers
+        self.device = base.device
+        self.A_slabs: dict[str, torch.Tensor] = {}
+        self.B_slabs: dict[str, torch.Tensor] = {}
+        self.A: dict[tuple[int, str], torch.Tensor] = {}
+        self.B: dict[tuple[int, str], torch.Tensor] = {}
+        self.params: list[torch.Tensor] = []
         dev = base.device
-        for li in range(base.n_layers):
+        if not _empty:
+            a_buf = {t: torch.empty(base.n_layers, r, base.shapes[t][1], dtype=torch.float32)
+                     for t in TARGETS if t in self.targets}
+            g = torch.Generator().manual_seed(seed)
+            for li in range(base.n_layers):
+                for t in TARGETS:
+                    if t not in self.targets:
+                        continue
+                    _, inn = base.shapes[t]
+                    bound = 1.0 / math.sqrt(inn)  # kaiming_uniform_(a=sqrt(5)), PEFT's default for lora_A
+                    a_buf[t][li].copy_((torch.rand(r, inn, generator=g) * 2 - 1) * bound)
             for t in TARGETS:
                 if t not in self.targets:
                     continue
-                out, inn = base.shapes[t]
-                bound = 1.0 / math.sqrt(inn)  # kaiming_uniform_(a=sqrt(5)), PEFT's default for lora_A
-                a = ((torch.rand(r, inn, generator=g) * 2 - 1) * bound).to(dev).requires_grad_()
-                b = torch.zeros(out, r, device=dev, requires_grad=True)
-                self.A[li, t], self.B[li, t] = a, b
-                self.params += [a, b]
+                out, _ = base.shapes[t]
+                a_slab = a_buf[t].to(dev).requires_grad_()
+                b_slab = torch.zeros(base.n_layers, out, r, device=dev, dtype=torch.float32, requires_grad=True)
+                self.A_slabs[t] = a_slab
+                self.B_slabs[t] = b_slab
+                self.params += [a_slab, b_slab]
+                for li in range(base.n_layers):
+                    self.A[li, t] = a_slab[li]
+                    self.B[li, t] = b_slab[li]
+            self._init_opt(lr)
         cuda = dev.type == "cuda"
+        self.loss_scale = INIT_SCALE if cuda else 1.0
+        self.clean_steps = 0
+        self._half_A: dict[str, torch.Tensor] | None = None
+        self._half_B: dict[str, torch.Tensor] | None = None
+
+    def _init_opt(self, lr: float):
+        cuda = self.device.type == "cuda"
         self.opt = torch.optim.AdamW(self.params, lr=lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01,
                                      fused=cuda, foreach=None if cuda else False)
-        self.loss_scale = INIT_SCALE if cuda else 1.0
-        self._half = None
 
     def cast(self):
-        self._half = {k: (self.A[k].to(self.dtype), (self.B[k] * self.scale).to(self.dtype)) for k in self.A}
+        self._half_A = {t: slab.to(self.dtype) for t, slab in self.A_slabs.items()}
+        self._half_B = {t: (slab * self.scale).to(self.dtype) for t, slab in self.B_slabs.items()}
 
     def uncast(self):
-        self._half = None
+        self._half_A = None
+        self._half_B = None
 
-    def half_weights(self, li, name):
-        return self._half.get((li, name)) if self._half is not None else None
+    def half_weights(self, li: int, name: str):
+        if self._half_A is None or name not in self._half_A:
+            return None
+        return self._half_A[name][li], self._half_B[name][li]
+
+    def half_slab(self, name: str):
+        return self._half_A[name], self._half_B[name]
 
     def nbytes(self):
         return sum(p.numel() for p in self.params) * 16
@@ -57,12 +101,76 @@ class Adapter:
     def state_for_export(self):
         """PEFT key -> fp32 CPU tensor."""
         out = {}
-        for (li, t), a in self.A.items():
+        for t in TARGETS:
+            if t not in self.A_slabs:
+                continue
             mod = "self_attn" if t in ("q_proj", "k_proj", "v_proj", "o_proj") else "mlp"
-            p = f"base_model.model.model.layers.{li}.{mod}.{t}"
-            out[f"{p}.lora_A.weight"] = a.detach().float().cpu().contiguous()
-            out[f"{p}.lora_B.weight"] = self.B[li, t].detach().float().cpu().contiguous()
+            a_cpu = self.A_slabs[t].detach().float().cpu().contiguous()
+            b_cpu = self.B_slabs[t].detach().float().cpu().contiguous()
+            for li in range(self.n_layers):
+                p = f"base_model.model.model.layers.{li}.{mod}.{t}"
+                out[f"{p}.lora_A.weight"] = a_cpu[li].clone()
+                out[f"{p}.lora_B.weight"] = b_cpu[li].clone()
         return out
+
+    def grads_for_export(self):
+        """PEFT key -> fp32 CPU grad tensor (used for parity verification)."""
+        out = {}
+        for t in TARGETS:
+            if t not in self.A_slabs:
+                continue
+            mod = "self_attn" if t in ("q_proj", "k_proj", "v_proj", "o_proj") else "mlp"
+            ag = self.A_slabs[t].grad.detach().float().cpu()
+            bg = self.B_slabs[t].grad.detach().float().cpu()
+            for li in range(self.n_layers):
+                p = f"base_model.model.model.layers.{li}.{mod}.{t}"
+                out[f"{p}.lora_A.weight"] = ag[li]
+                out[f"{p}.lora_B.weight"] = bg[li]
+        return out
+
+    def export_migration(self) -> dict:
+        """Serialize weights, optimizer state, and loss scale to CPU for cross-GPU migration."""
+        sd = self.opt.state_dict()
+        cpu_state = {k: _move_opt_state_to_cpu(v) for k, v in sd["state"].items()}
+        return {
+            "A": {t: w.detach().cpu().contiguous() for t, w in self.A_slabs.items()},
+            "B": {t: w.detach().cpu().contiguous() for t, w in self.B_slabs.items()},
+            "opt_state": {"state": cpu_state, "param_groups": sd["param_groups"]},
+            "loss_scale": self.loss_scale,
+            "clean_steps": self.clean_steps,
+        }
+
+    @classmethod
+    def from_migration(cls, spec: dict, payload: dict, base: Base) -> "Adapter":
+        ad = cls(spec["r"], spec["alpha"], spec["targets"], spec["lr"], spec["seed"], base, _empty=True)
+        dev = base.device
+        for t in TARGETS:
+            if t not in ad.targets:
+                continue
+            a_slab = payload["A"][t].to(device=dev, dtype=torch.float32).requires_grad_()
+            b_slab = payload["B"][t].to(device=dev, dtype=torch.float32).requires_grad_()
+            ad.A_slabs[t] = a_slab
+            ad.B_slabs[t] = b_slab
+            ad.params += [a_slab, b_slab]
+            for li in range(base.n_layers):
+                ad.A[li, t] = a_slab[li]
+                ad.B[li, t] = b_slab[li]
+        ad._init_opt(spec["lr"])
+        osd = payload["opt_state"]
+        dev_state = {}
+        for k, v in osd["state"].items():
+            st = {}
+            for sk, (sv, orig_dev) in v.items():
+                if isinstance(sv, torch.Tensor):
+                    target_dev = dev if orig_dev == "cuda" and dev.type == "cuda" else torch.device("cpu")
+                    st[sk] = sv.to(device=target_dev)
+                else:
+                    st[sk] = sv
+            dev_state[k] = st
+        ad.opt.load_state_dict({"state": dev_state, "param_groups": osd["param_groups"]})
+        ad.loss_scale = payload["loss_scale"]
+        ad.clean_steps = payload["clean_steps"]
+        return ad
 
 
 class JobRun:
@@ -91,31 +199,58 @@ class JobRun:
     def next_step_tokens(self):
         return sum(self.lens[i] for i in self.steps[self.done_steps])
 
+    def remaining_steps(self):
+        return self.total_steps - self.done_steps
+
     def priority(self):
         s = self.spec
         return (0 if s["tier"] == "fast" else 1, s["deadline"], s["arrival"])
 
+    def export_migration(self) -> dict:
+        return {
+            "spec": self.spec,
+            "done_steps": self.done_steps,
+            "last_loss": self.last_loss,
+            "overflows": self.overflows,
+            "remaining_tokens": self.remaining_tokens,
+            "adapter": self.adapter.export_migration() if self.adapter is not None else None,
+        }
+
+    @classmethod
+    def from_migration(cls, payload: dict, base: Base) -> "JobRun":
+        jr = cls(payload["spec"])
+        jr.done_steps = payload["done_steps"]
+        jr.last_loss = payload["last_loss"]
+        jr.overflows = payload["overflows"]
+        jr.remaining_tokens = payload["remaining_tokens"]
+        if payload["adapter"] is not None:
+            jr.adapter = Adapter.from_migration(payload["spec"], payload["adapter"], base)
+        return jr
+
 
 class Engine:
-    def __init__(self, base: Base, mb_tokens=8192, mb_pad=12288, ce_chunk=1024, grad_ckpt=False):
+    def __init__(self, base: Base, mb_tokens=8192, mb_pad=12288, ce_chunk=512, grad_ckpt=False):
         self.base = base
         self.fwd = Forward(base, ce_chunk=ce_chunk, grad_ckpt=grad_ckpt)
         self.mb_tokens, self.mb_pad = mb_tokens, mb_pad
         self.stats = {"iterations": 0, "tokens": 0, "steps": 0, "overflows": 0, "oom": 0, "busy_s": 0.0}
 
     def _microbatches(self, rows):
-        """rows: [(slot, ids, labels)] grouped by slot -> list of row lists within the token budgets."""
+        """rows: [(slot, ids, labels)]. Bucketed by length before slicing, then sorted by slot per micro-batch."""
+        bucketed = sorted(rows, key=lambda r: ((len(r[1]) - 1) // LEN_BUCKET_SIZE, r[0], len(r[1])))
         mbs, cur, real, L = [], [], 0, 0
-        for r in rows:
+        for r in bucketed:
             n = len(r[1])
             nl = max(L, n)
             if cur and (real + n > self.mb_tokens or (len(cur) + 1) * nl > self.mb_pad):
+                cur.sort(key=lambda x: (x[0], len(x[1])))
                 mbs.append(cur)
                 cur, real, nl = [], 0, n
             cur.append(r)
             real += n
             L = nl
         if cur:
+            cur.sort(key=lambda x: (x[0], len(x[1])))
             mbs.append(cur)
         return mbs
 
@@ -183,6 +318,7 @@ class Engine:
             if found[slot] > 0:
                 a.opt.zero_grad(set_to_none=True)
                 a.loss_scale = max(a.loss_scale / 2, 1.0)
+                a.clean_steps = 0
                 j.overflows += 1
                 self.stats["overflows"] += 1
                 results.append((j, False))
@@ -190,8 +326,10 @@ class Engine:
             torch.nn.utils.clip_grad_norm_(a.params, 1.0, foreach=dev.type == "cuda")
             a.opt.step()
             a.opt.zero_grad(set_to_none=True)
-            if a.loss_scale < INIT_SCALE:
+            a.clean_steps += 1
+            if a.loss_scale < INIT_SCALE and a.clean_steps >= GROWTH_INTERVAL:
                 a.loss_scale = min(a.loss_scale * 2, INIT_SCALE)
+                a.clean_steps = 0
             j.remaining_tokens -= sum(j.lens[i] for i in j.steps[j.done_steps])
             j.done_steps += 1
             j.last_loss = losses[slot] / ntok[slot]

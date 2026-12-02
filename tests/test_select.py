@@ -1,5 +1,5 @@
 from service.engine import JobRun
-from service.worker import fast_has_slack, select
+from service.worker import _pick_stealable, fast_has_slack, select
 
 SHAPES = {"q_proj": (8, 8)}
 
@@ -61,3 +61,30 @@ def test_full_fast_iteration_leaves_no_room():
     sel = select(fast + [batch], iter_tokens=20, resident=0, budget=10**12, shapes=SHAPES, n_layers=1,
                  batch_fill=10_000)
     assert [j.id for j in sel] == ["f0"]
+
+
+def test_lrsf_orders_most_steps_first_when_slack_is_high():
+    now = 1_000.0
+    short = job("short", "batch", n=8, bs=4, deadline=now + 200)   # 2 steps, earlier deadline
+    long = job("long", "batch", n=24, bs=4, deadline=now + 250)    # 6 steps, later deadline
+    sel = select([short, long], iter_tokens=10_000, resident=0, budget=10**12, shapes=SHAPES, n_layers=1,
+                 now=now, lrsf_slack=120.0)
+    assert [j.id for j in sel] == ["long", "short"]
+
+
+def test_lrsf_falls_back_to_edf_when_any_job_near_deadline():
+    now = 1_000.0
+    urgent = job("urgent", "batch", n=8, bs=4, deadline=now + 90)  # <= 120s slack
+    long = job("long", "batch", n=24, bs=4, deadline=now + 300)
+    sel = select([long, urgent], iter_tokens=10_000, resident=0, budget=10**12, shapes=SHAPES, n_layers=1,
+                 now=now, lrsf_slack=120.0)
+    assert [j.id for j in sel] == ["urgent", "long"]
+
+
+def test_pick_stealable_ignores_fast_and_single_job():
+    f = job("f", "fast", n=16, bs=4)
+    b1 = job("b1", "batch", n=4, bs=4)    # 1 step left -> not stealable
+    b2 = job("b2", "batch", n=16, bs=4)   # 4 steps left -> stealable
+    assert _pick_stealable({"b2": b2}) is None
+    assert _pick_stealable({"f": f, "b1": b1}) is None
+    assert _pick_stealable({"f": f, "b1": b1, "b2": b2}).id == "b2"

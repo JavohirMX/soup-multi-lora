@@ -1,4 +1,4 @@
-"""One training process per GPU: keeps the base resident and trains the jobs assigned to it in shared iterations."""
+"""One training process per GPU: keeps the base resident and trains jobs pulled from the coordinator."""
 from __future__ import annotations
 
 import os
@@ -15,16 +15,20 @@ def adapter_bytes(spec, shapes, n_layers):
     return 16 * n_layers * sum(spec["r"] * (o + i) for t, (o, i) in shapes.items() if t in spec["targets"])
 
 
-def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0):
-    """Jobs for one iteration, earliest-deadline first within a tier.
+def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0, now=None, lrsf_slack=C.LRSF_SLACK):
+    """Jobs for one iteration.
 
-    Fast jobs are packed first. Batch jobs join the same iteration only while the extra tokens
-    stay within ``batch_fill`` and the iteration still has room. ``batch_fill`` of 0 keeps an
-    iteration that already has a fast job free of batch work. A step that does not fit is skipped.
+    Fast jobs always take priority (earliest-deadline first). Within batch jobs, when ``now`` is
+    provided and every waiting batch job has more than ``lrsf_slack`` seconds until its deadline,
+    jobs with the most remaining steps are scheduled first so high-step jobs do not trail alone at
+    the end; otherwise strict earliest-deadline first applies.
     """
-    waiting = sorted(jobs, key=lambda j: j.priority())
-    fast = [j for j in waiting if j.spec["tier"] == "fast"]
-    batch = [j for j in waiting if j.spec["tier"] != "fast"]
+    fast = sorted((j for j in jobs if j.spec["tier"] == "fast"), key=lambda j: j.priority())
+    raw_batch = [j for j in jobs if j.spec["tier"] != "fast"]
+    if now is not None and raw_batch and all(j.spec["deadline"] - now > lrsf_slack for j in raw_batch):
+        batch = sorted(raw_batch, key=lambda j: (-j.remaining_steps(), j.spec["deadline"], j.spec["arrival"]))
+    else:
+        batch = sorted(raw_batch, key=lambda j: j.priority())
 
     def pack(cands, sel, tok, limit, resident):
         for j in cands:
@@ -50,29 +54,47 @@ def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0):
 
 
 def fast_has_slack(jobs, now, slack):
-    """True when a finished fast step may be followed by one batch step.
-
-    There has to be a fast job still waiting, and every one of them needs more than ``slack``
-    seconds until its deadline. With no fast job left, the normal loop already runs batch work.
-    """
+    """True when a finished fast step may be followed by one batch step."""
     fast = [j for j in jobs if j.spec["tier"] == "fast"]
     return bool(fast) and all(j.spec["deadline"] - now > slack for j in fast)
 
 
+def _warmup_job(jid, r, targets, n_rows, L, bs, seed):
+    rng = random.Random(seed)
+    rows = []
+    for _ in range(n_rows):
+        n = rng.randint(L // 2, L)
+        ids = [rng.randrange(1000, 100000) for _ in range(n)]
+        rows.append((ids, [-100] * (n // 3) + ids[n // 3:]))
+    return {"id": jid, "tier": "batch", "deadline": 0, "arrival": 0, "r": r, "alpha": 2 * r,
+            "targets": targets, "lr": 1e-4, "epochs": 1, "batch_size": bs, "seed": seed, "rows": rows}
+
+
 def warmup(engine, JobRun):
-    rng = random.Random(0)
-    for r, targets, n_rows, L in ((16, list(engine.base.shapes), 24, 400), (8, ["q_proj", "v_proj"], 8, 900),
-                                  (64, list(engine.base.shapes), 6, 120)):
-        rows = []
-        for _ in range(n_rows):
-            n = rng.randint(L // 2, L)
-            ids = [rng.randrange(1000, 100000) for _ in range(n)]
-            rows.append((ids, [-100] * (n // 3) + ids[n // 3:]))
-        j = JobRun({"id": "warmup", "tier": "batch", "deadline": 0, "arrival": 0, "r": r, "alpha": 2 * r,
-                    "targets": targets, "lr": 1e-4, "epochs": 1, "batch_size": 8, "seed": 0, "rows": rows})
+    all_t = list(engine.base.shapes)
+    for idx, (r, targets, n_rows, L) in enumerate((
+        (16, all_t, 24, 400),
+        (8, ["q_proj", "v_proj"], 8, 900),
+        (64, all_t, 6, 120),
+    )):
+        j = JobRun(_warmup_job(f"warmup-{idx}", r, targets, n_rows, L, 8, idx))
         while j.done_steps < min(j.total_steps, 2):
             engine.iterate([j])
+    # Also warm up the batched multi-adapter torch.bmm path (N >= 3)
+    multi = [JobRun(_warmup_job(f"warmup-m{k}", 8 if k % 2 else 16, all_t, 4, 160, 2, 10 + k)) for k in range(4)]
+    for _ in range(2):
+        engine.iterate(multi)
     engine.stats.update({k: 0 for k in engine.stats})
+
+
+def _pick_stealable(jobs: dict) -> object | None:
+    """Choose one batch job to migrate to an idle peer (prefers unstarted, else most remaining steps)."""
+    if len(jobs) < 2:
+        return None
+    cands = [j for j in jobs.values() if j.spec["tier"] != "fast" and j.remaining_steps() >= 2]
+    if not cands:
+        return None
+    return max(cands, key=lambda j: (j.adapter is None, j.remaining_steps(), j.remaining_tokens))
 
 
 def worker_main(idx, device, model_path, inbox, outbox):
@@ -107,14 +129,37 @@ def worker_main(idx, device, model_path, inbox, outbox):
         except Exception:
             outbox.put(("failed", jid, traceback.format_exc()[-2000:]))
 
+    def handle_msg(msg):
+        kind, body = msg
+        if kind == "stop":
+            return False
+        if kind == "job":
+            jobs[body["id"]] = JobRun(body)
+        elif kind == "resume":
+            jr = JobRun.from_migration(body, base)
+            jobs[jr.id] = jr
+        elif kind == "steal":
+            target_idx = body
+            victim = _pick_stealable(jobs)
+            if victim is None:
+                outbox.put(("steal_none", idx, None))
+            else:
+                jobs.pop(victim.id, None)
+                payload = victim.export_migration()
+                victim.adapter = None
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+                outbox.put(("migrate", victim.id, {"to": target_idx, "from": idx, "payload": payload}))
+        return True
+
     while True:
+        if not jobs:
+            outbox.put(("idle", idx, None))
         try:
             while True:
                 msg = inbox.get() if not jobs else inbox.get_nowait()
-                if msg[0] == "stop":
+                if not handle_msg(msg):
                     return
-                if msg[0] == "job":
-                    jobs[msg[1]["id"]] = JobRun(msg[1])
         except queue.Empty:
             pass
         if not jobs:
@@ -128,7 +173,7 @@ def worker_main(idx, device, model_path, inbox, outbox):
                 res = engine.iterate(sel)
             except Exception:
                 tb = traceback.format_exc()
-                for j in sel:  # restart these jobs from scratch; give up only if they keep failing
+                for j in sel:
                     failures[j.id] = failures.get(j.id, 0) + 1
                     fresh = JobRun(j.spec)
                     if failures[j.id] > 3:
@@ -154,11 +199,9 @@ def worker_main(idx, device, model_path, inbox, outbox):
 
         resident = sum(adapter_bytes(j.spec, base.shapes, base.n_layers) for j in jobs.values() if j.adapter)
         sel = select(list(jobs.values()), C.ITER_TOKENS, resident, budget, base.shapes, base.n_layers,
-                     C.BATCH_FILL)
+                     C.BATCH_FILL, now=time.time(), lrsf_slack=C.LRSF_SLACK)
         if not run(sel):
             continue
-        # The fast step has already returned. One short batch step may follow while those fast
-        # jobs still have slack, so the batch backlog moves without stretching the fast step.
         if (C.BATCH_GAP > 0 and all(j.spec["tier"] == "fast" for j in sel)
                 and fast_has_slack(jobs.values(), time.time(), C.BATCH_SLACK)):
             resident = sum(adapter_bytes(j.spec, base.shapes, base.n_layers) for j in jobs.values() if j.adapter)

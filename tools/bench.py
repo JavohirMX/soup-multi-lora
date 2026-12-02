@@ -81,10 +81,10 @@ def sec_latency(base, out):
 
 def sec_mb(base, out):
     res = []
-    for mb, pad, ck in ((4096, 6144, False), (6144, 8192, False), (8192, 12288, False), (12288, 16384, True),
-                        (16384, 24576, True)):
+    for mb, pad, ck in ((3072, 8192, False), (4096, 8192, False), (5120, 10240, False),
+                        (6144, 12288, False), (12288, 16384, True)):
         try:
-            eng = Engine(base, mb_tokens=mb, mb_pad=pad, grad_ckpt=ck)
+            eng = Engine(base, mb_tokens=mb, mb_pad=pad, ce_chunk=512, grad_ckpt=ck)
             jobs = [synth_job(f"j{i}", 400, 8, 120, 500, seed=i) for i in range(12)]
             timed(eng, jobs, 1)
             torch.cuda.reset_peak_memory_stats()
@@ -96,6 +96,24 @@ def sec_mb(base, out):
         print("mb", res[-1], flush=True)
         torch.cuda.empty_cache()
     out["mb"] = res
+
+
+def sec_tiny_shared(base, out):
+    """Packed Tiny-shaped jobs (bs=1..2, len 60..256) at N=1..24."""
+    res = []
+    for n in (1, 4, 8, 16, 24):
+        eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=512)
+        jobs = [synth_job(f"t{i}", 64, 1 if i % 2 == 0 else 2, 60, 256, r=8 if i % 2 else 16, seed=i)
+                for i in range(n)]
+        timed(eng, jobs, 1)
+        torch.cuda.reset_peak_memory_stats()
+        dt, tok = timed(eng, jobs, 6)
+        res.append({"adapters": n, "iter_s": round(dt / 6, 4), "tok_per_s": round(tok / dt),
+                    "peak_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)})
+        print("tiny_shared", res[-1], flush=True)
+        del jobs, eng
+        torch.cuda.empty_cache()
+    out["tiny_shared"] = res
 
 
 def _shared_points(base, hook=None):
@@ -123,17 +141,21 @@ def _shared_points(base, hook=None):
 
 
 def sec_compile(base, out):
-    """Eager packed step, then the same step with torch.compile on the forward. The service stays eager."""
-    eager = _shared_points(base)
-    compiled = []
+    """Compare eager base ops (SOUP_COMPILE=0) vs compiled pure-tensor ops (SOUP_COMPILE=1)."""
+    prev = os.environ.get("SOUP_COMPILE")
     try:
-        def hook(eng):
-            eng.fwd.hidden = torch.compile(eng.fwd.hidden, dynamic=True)
-
-        compiled = _shared_points(base, hook)
+        os.environ["SOUP_COMPILE"] = "0"
+        eager = _shared_points(base)
+        os.environ["SOUP_COMPILE"] = "1"
+        compiled = _shared_points(base)
     except Exception:
         compiled = {"error": traceback.format_exc()[-3000:]}
         print("compile failed:", compiled["error"], flush=True)
+    finally:
+        if prev is None:
+            os.environ.pop("SOUP_COMPILE", None)
+        else:
+            os.environ["SOUP_COMPILE"] = prev
     out["compile"] = {"eager": eager, "compiled": compiled}
     if isinstance(compiled, list):
         by_n = {r["adapters"]: r["tok_per_s"] for r in compiled}
@@ -227,7 +249,8 @@ def main():
     out = {"gpu": torch.cuda.get_device_name(0), "torch": torch.__version__}
     for s in a.sections.split(","):
         try:
-            {"shared": sec_shared, "latency": sec_latency, "mb": sec_mb, "compile": sec_compile}[s](base, out) \
+            {"shared": sec_shared, "latency": sec_latency, "mb": sec_mb,
+             "compile": sec_compile, "tiny_shared": sec_tiny_shared}[s](base, out) \
                 if s != "quality" else sec_quality(base, out, a.quality_jobs, kit)
         except Exception:
             out[s] = {"error": traceback.format_exc()[-3000:]}
