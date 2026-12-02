@@ -88,3 +88,17 @@ def test_pick_stealable_ignores_fast_and_single_job():
     assert _pick_stealable({"b2": b2}) is None
     assert _pick_stealable({"f": f, "b1": b1}) is None
     assert _pick_stealable({"f": f, "b1": b1, "b2": b2}).id == "b2"
+
+
+def test_fast_fill_to_tops_up_only_small_fast_steps():
+    small_fast = job("fs", "fast", n=4, bs=4)   # 16 tokens
+    big_fast = job("fb", "fast", n=32, bs=32)   # 128 tokens
+    batch = job("b", "batch", n=8, bs=4)        # 16 tokens per step
+    # Small fast (16) + batch (16) = 32 <= 40 -> topped up
+    sel1 = select([small_fast, batch], iter_tokens=10_000, resident=0, budget=10**12,
+                  shapes=SHAPES, n_layers=1, fast_fill_to=40)
+    assert [j.id for j in sel1] == ["fs", "b"]
+    # Big fast (128 > 40) -> batch excluded
+    sel2 = select([big_fast, batch], iter_tokens=10_000, resident=0, budget=10**12,
+                  shapes=SHAPES, n_layers=1, fast_fill_to=40)
+    assert [j.id for j in sel2] == ["fb"]

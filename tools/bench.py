@@ -81,21 +81,96 @@ def sec_latency(base, out):
 
 def sec_mb(base, out):
     res = []
-    for mb, pad, ck in ((3072, 8192, False), (4096, 8192, False), (5120, 10240, False),
-                        (6144, 12288, False), (12288, 16384, True)):
+    for mb, pad, ce, ck in ((4096, 8192, 256, False), (4608, 9216, 256, False),
+                            (5120, 10240, 256, False), (5632, 11264, 256, False)):
         try:
-            eng = Engine(base, mb_tokens=mb, mb_pad=pad, ce_chunk=512, grad_ckpt=ck)
+            eng = Engine(base, mb_tokens=mb, mb_pad=pad, ce_chunk=ce, grad_ckpt=ck)
             jobs = [synth_job(f"j{i}", 400, 8, 120, 500, seed=i) for i in range(12)]
             timed(eng, jobs, 1)
             torch.cuda.reset_peak_memory_stats()
             dt, tok = timed(eng, jobs, 3)
-            res.append({"mb_tokens": mb, "ckpt": ck, "tok_per_s": round(tok / dt), "oom": eng.stats["oom"],
-                        "final_mb": eng.mb_tokens, "peak_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)})
+            res.append({"mb_tokens": mb, "ce_chunk": ce, "ckpt": ck, "tok_per_s": round(tok / dt),
+                        "oom": eng.stats["oom"], "final_mb": eng.mb_tokens,
+                        "peak_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2)})
         except Exception as e:
-            res.append({"mb_tokens": mb, "ckpt": ck, "error": repr(e)[:200]})
+            res.append({"mb_tokens": mb, "ce_chunk": ce, "ckpt": ck, "error": repr(e)[:200]})
         print("mb", res[-1], flush=True)
         torch.cuda.empty_cache()
     out["mb"] = res
+
+
+def sec_compile_stress(base, out):
+    """Stress-test N=1 jobs across varied (bs, len, r, targets) with SOUP_SINGLE_COMPILE=0 vs 1."""
+    rng = random.Random(99)
+    cases = []
+    tg_sets = (["q_proj", "v_proj"], ["q_proj", "k_proj", "v_proj", "o_proj"], ALL)
+    for k in range(30):
+        bs = rng.choice([1, 2, 4, 8])
+        hi = rng.choice([160, 256, 512, 1024])
+        lo = max(32, hi // 3)
+        r = rng.choice([4, 8, 16, 32, 64])
+        tg = tg_sets[k % 3]
+        cases.append(synth_job(f"cs{k}", bs * 2, bs, lo, hi, r=r, targets=tg, seed=100 + k))
+
+    def run_mode(single_compile: str):
+        prev = os.environ.get("SOUP_SINGLE_COMPILE")
+        os.environ["SOUP_SINGLE_COMPILE"] = single_compile
+        try:
+            eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=256)
+            torch.cuda.synchronize()
+            tw = time.time()
+            # Warmup the 3 target sets
+            for tg in tg_sets:
+                j = synth_job("w", 16, 4, 80, 256, r=16, targets=tg, seed=7)
+                eng.iterate([j])
+            torch.cuda.synchronize()
+            warmup_s = time.time() - tw
+
+            # Fresh jobs per stress run
+            step_times, tok = [], 0
+            for j in cases:
+                j.done_steps = 0
+                j.adapter = None
+                j.remaining_tokens = sum(j.lens[i] for s in j.steps for i in s)
+                torch.cuda.synchronize()
+                t0 = time.time()
+                tok += j.next_step_tokens()
+                eng.iterate([j])
+                torch.cuda.synchronize()
+                step_times.append(time.time() - t0)
+                j.adapter = None
+            tot_s = sum(step_times)
+            bs1_times = [dt for j, dt in zip(cases, step_times) if j.spec["batch_size"] == 1]
+            return {
+                "single_compile": int(single_compile),
+                "warmup_s": round(warmup_s, 2),
+                "total_s": round(tot_s, 2),
+                "max_step_s": round(max(step_times), 3),
+                "bs1_mean_s": round(sum(bs1_times) / len(bs1_times), 4) if bs1_times else None,
+                "tok_per_s": round(tok / tot_s),
+            }
+        finally:
+            if prev is None:
+                os.environ.pop("SOUP_SINGLE_COMPILE", None)
+            else:
+                os.environ["SOUP_SINGLE_COMPILE"] = prev
+            torch.cuda.empty_cache()
+
+    base_res = run_mode("0")
+    print("compile_stress leaf:", base_res, flush=True)
+    try:
+        split_res = run_mode("1")
+    except Exception:
+        split_res = {"error": traceback.format_exc()[-2000:]}
+    print("compile_stress split:", split_res, flush=True)
+    safe = (
+        isinstance(split_res, dict)
+        and "error" not in split_res
+        and split_res["warmup_s"] < 60.0
+        and split_res["max_step_s"] < 1.5
+        and split_res["tok_per_s"] > base_res["tok_per_s"] * 1.03
+    )
+    out["compile_stress"] = {"leaf": base_res, "split": split_res, "split_safe": safe}
 
 
 def sec_tiny_shared(base, out):
@@ -250,7 +325,8 @@ def main():
     for s in a.sections.split(","):
         try:
             {"shared": sec_shared, "latency": sec_latency, "mb": sec_mb,
-             "compile": sec_compile, "tiny_shared": sec_tiny_shared}[s](base, out) \
+             "compile": sec_compile, "tiny_shared": sec_tiny_shared,
+             "compile_stress": sec_compile_stress}[s](base, out) \
                 if s != "quality" else sec_quality(base, out, a.quality_jobs, kit)
         except Exception:
             out[s] = {"error": traceback.format_exc()[-3000:]}

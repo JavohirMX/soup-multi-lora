@@ -15,7 +15,8 @@ def adapter_bytes(spec, shapes, n_layers):
     return 16 * n_layers * sum(spec["r"] * (o + i) for t, (o, i) in shapes.items() if t in spec["targets"])
 
 
-def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0, now=None, lrsf_slack=C.LRSF_SLACK):
+def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0, now=None, lrsf_slack=C.LRSF_SLACK,
+           fast_fill_to=0):
     """Jobs for one iteration.
 
     Fast jobs always take priority (earliest-deadline first). Within batch jobs, when ``now`` is
@@ -48,7 +49,10 @@ def select(jobs, iter_tokens, resident, budget, shapes, n_layers, batch_fill=0, 
         sel, _, _ = pack(batch, [], 0, iter_tokens, resident)
         return sel
     sel, tok, resident = pack(fast, [], 0, iter_tokens, resident)
-    if batch_fill > 0 and tok < iter_tokens:
+    if fast_fill_to > tok:
+        limit = min(iter_tokens, fast_fill_to)
+        sel, tok, resident = pack(batch, sel, tok, limit, resident)
+    elif batch_fill > 0 and tok < iter_tokens:
         sel, _, _ = pack(batch, sel, tok, min(iter_tokens, tok + batch_fill), resident)
     return sel
 
@@ -200,7 +204,7 @@ def worker_main(idx, device, model_path, inbox, outbox):
 
         resident = sum(adapter_bytes(j.spec, base.shapes, base.n_layers) for j in jobs.values() if j.adapter)
         sel = select(list(jobs.values()), C.ITER_TOKENS, resident, budget, base.shapes, base.n_layers,
-                     C.BATCH_FILL, now=time.time(), lrsf_slack=C.LRSF_SLACK)
+                     C.BATCH_FILL, now=time.time(), lrsf_slack=C.LRSF_SLACK, fast_fill_to=C.FAST_FILL_TO)
         if not run(sel):
             continue
         if (C.BATCH_GAP > 0 and all(j.spec["tier"] == "fast" for j in sel)

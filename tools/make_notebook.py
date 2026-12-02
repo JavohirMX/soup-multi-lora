@@ -197,6 +197,121 @@ print(json.dumps({"runs": runs}, indent=1)[:8000], flush=True)
 '''
 
 
+EXP_SUITE = r'''
+import json, signal, sys
+sys.path.insert(0, "/kaggle/working/src")
+from tools.sweep_pick import pick
+
+ROOT = "/kaggle/working/sweep"
+os.makedirs(ROOT, exist_ok=True)
+bench = json.load(open("/kaggle/working/bench.json"))
+safe_mbs = [r["mb_tokens"] for r in bench.get("mb", []) if not r.get("error") and r.get("oom", 1) == 0]
+best_mb = max(safe_mbs) if safe_mbs else 4096
+split_safe = bool(bench.get("compile_stress", {}).get("split_safe", False))
+print(f"Bench resolved: best_mb={best_mb}, split_safe={split_safe}", flush=True)
+
+def wait_down():
+    for _ in range(90):
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+            time.sleep(1)
+        except Exception:
+            return
+    raise RuntimeError("previous service is still answering")
+
+def start(cfg, log_path):
+    wait_down()
+    env = os.environ.copy()
+    env["SOUP_MB_TOKENS"] = str(cfg["mb"])
+    env["SOUP_MB_PAD"] = str(max(8192, cfg["mb"] * 2))
+    env["SOUP_ITER_TOKENS"] = str(cfg["iter"])
+    env["SOUP_CE_CHUNK"] = str(cfg["ce"])
+    env["SOUP_FAST_FILL_TO"] = str(cfg["fast_fill_to"])
+    env["SOUP_SINGLE_COMPILE"] = str(cfg["single_compile"])
+    env["SOUP_BATCH_FILL"] = "0"
+    env["SOUP_BATCH_GAP"] = "0"
+    log = open(log_path, "w")
+    svc = subprocess.Popen("cd /kaggle/working/solution && exec bash run.sh",
+                           shell=True, start_new_session=True, stdout=log, stderr=subprocess.STDOUT, env=env)
+    t0 = time.time()
+    while True:
+        try:
+            urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+            break
+        except Exception:
+            time.sleep(2)
+            assert time.time() - t0 < 300 and svc.poll() is None, open(log_path).read()[-4000:]
+    ready_s = round(time.time() - t0, 1)
+    print(f"ready {cfg['name']} after {ready_s}s", flush=True)
+    return svc, log, ready_s
+
+def stop(svc, log):
+    os.killpg(svc.pid, signal.SIGTERM)
+    try:
+        svc.wait(timeout=40)
+    except subprocess.TimeoutExpired:
+        os.killpg(svc.pid, signal.SIGKILL)
+        svc.wait(timeout=20)
+    log.close()
+    time.sleep(2)
+
+def scenario_metrics(drive_json):
+    d = json.load(open(drive_json))
+    out = {}
+    for name in ("steady", "tiny"):
+        m = d["scenarios"][name]["metrics"]
+        out[name] = {"n": m["n_jobs"], "in_sla": m["in_sla"], "makespan_s": m["makespan_s"],
+                     "ratio": m["ratio_vs_reference"], "p95": m["fast_slowdown_p95"],
+                     "batch_wait_s": m["batch_max_wait_s"]}
+    return out
+
+def drive(cfg):
+    name = cfg["name"]
+    run = os.path.join(ROOT, name)
+    os.makedirs(os.path.join(run, "drive"), exist_ok=True)
+    svc, log, ready_s = start(cfg, os.path.join(run, "solution.log"))
+    row = dict(cfg, ready_s=ready_s)
+    try:
+        subprocess.run("python stand_drive.py --reference reference.json --out " + os.path.join(run, "drive")
+                       + " --scenarios steady,tiny", cwd=KIT, shell=True, check=True)
+        row.update(scenario_metrics(os.path.join(run, "drive", "drive.json")))
+    except Exception as e:
+        row["error"] = str(e)[-500:]
+    finally:
+        stop(svc, log)
+        subprocess.run("rm -rf " + os.path.join(run, "drive", "adapters") + " /tmp/soup-adapters", shell=True)
+    print(json.dumps(row), flush=True)
+    return row
+
+cfgs = [{"name": "cfg-a-4096", "mb": 4096, "iter": 4096, "ce": 256, "fast_fill_to": 0, "single_compile": 0}]
+if best_mb > 4096 or split_safe:
+    cfgs.append({"name": f"cfg-b-{best_mb}", "mb": best_mb, "iter": best_mb, "ce": 256,
+                 "fast_fill_to": 0, "single_compile": int(split_safe)})
+cfgs.append({"name": f"cfg-c-topup-{best_mb}", "mb": best_mb, "iter": best_mb, "ce": 256,
+             "fast_fill_to": 384, "single_compile": int(split_safe)})
+
+runs = [drive(c) for c in cfgs]
+winner = pick(runs, p95=0.85)
+print("WINNER:", winner["name"], "geo:", round((winner["steady"]["ratio"] * winner["tiny"]["ratio"]) ** 0.5, 4), flush=True)
+json.dump({"best_mb": best_mb, "split_safe": split_safe, "runs": runs, "winner": winner},
+          open(os.path.join(ROOT, "suite.json"), "w"), indent=1)
+
+# Run full 4-scenario + quality + isolation stand on the winner
+w_env = os.environ.copy()
+w_env["SOUP_MB_TOKENS"] = str(winner["mb"])
+w_env["SOUP_MB_PAD"] = str(max(8192, winner["mb"] * 2))
+w_env["SOUP_ITER_TOKENS"] = str(winner["iter"])
+w_env["SOUP_CE_CHUNK"] = str(winner["ce"])
+w_env["SOUP_FAST_FILL_TO"] = str(winner["fast_fill_to"])
+w_env["SOUP_SINGLE_COMPILE"] = str(winner["single_compile"])
+w_env["SOUP_BATCH_FILL"] = "0"
+w_env["SOUP_BATCH_GAP"] = "0"
+subprocess.run(f"bash {KIT}/run_stand.sh /kaggle/working/solution /kaggle/working/stand-out",
+               shell=True, check=True, env=w_env)
+subprocess.run("rm -rf /kaggle/working/stand-out/drive/adapters /kaggle/working/stand-out/iso/adapters", shell=True)
+'''
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
@@ -212,6 +327,8 @@ def main():
     ap.add_argument("--gap", action="store_true", help="dev only: batch gap 0, 512, and 1024, each driven twice")
     ap.add_argument("--probes", action="store_true",
                     help="dev only: compile bench, then the full stand at batch fill 2048")
+    ap.add_argument("--exp-suite", action="store_true",
+                    help="dev only: bench (latency,mb,compile_stress) + 3-cfg steady/tiny sweep + full stand on winner")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -316,6 +433,29 @@ Fast jobs are still packed first. `SOUP_BATCH_FILL` is how many batch tokens may
 The winner is driven once more for quality. Steady and Tiny only.
 """),
             code(SWEEP),
+        ]
+    elif a.exp_suite:
+        cells += [
+            md("""
+# Experiment Suite (`bench` + `Steady/Tiny` A/B + Full Stand on Winner)
+
+1. Runs `latency`, `mb` (`ce_chunk=256`, `4096..5632`), and `compile_stress` (30 mixed-shape `N=1` steps).
+2. Sweeps up to 3 targeted configs on `Steady` + `Tiny` (`4096`, `best_mb`, and `FAST_FILL_TO=384`).
+3. Runs the full 4-scenario + quality + isolation stand on the `Steady x Tiny` winner.
+"""),
+            code("""
+!cd /kaggle/working/src && python tools/bench.py --sections latency,mb,compile_stress --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log
+!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=1)[:8000])"
+"""),
+            code(EXP_SUITE),
+            code("""
+from IPython.display import display, Markdown
+print(open("/kaggle/working/stand-out/ready.txt").read())
+display(Markdown(open("/kaggle/working/stand-out/score.md").read()))
+import json
+print("SCORE:", json.load(open("/kaggle/working/stand-out/drive/score.json")))
+print("SUITE:", json.dumps(json.load(open("/kaggle/working/sweep/suite.json")), indent=1)[:8000])
+"""),
         ]
     else:
         if a.bench:
