@@ -216,3 +216,19 @@ Because `stand_drive.py` submits jobs in real time at fixed arrival offsets (`ar
 - **Static-buffer `CUDAGraph` on `N=1` (`bs=1..2`)**: Failed capture due to PyTorch `AccumulateGrad` stream mismatch on dynamic worker adapters (`cudaErrorStreamCaptureInvalidated`); rejected.
 
 **Decision.** Promote `TritonChunkedCE(1024)` + `Fused N <= 3 QKV/GateUp` + `LORA_TILE_MAX=512` + `_probe_gqa_efficient` removal (with random epoch order preserved and `LRSF_SLACK=120`) as `soup-multi-lora-service` **v8** and run to **`COMPLETE`**.
+
+## 11. Final Submission — `service-v8` (`bb869fa` / `900804e`, `COMPLETE`)
+
+Submission notebook version 8 (`local/service-v8/`), pinned at code commit `bb869fa` (`KernelWorkerStatus.COMPLETE`).
+
+- **Score**: **`1.927`** (`1.9266`, best yet; **`95.9%`** of the `2.0088` 0 ms open-seed arrival-schedule ceiling)
+- **Tie-break `fast_p95`**: **`0.517`** (`v6`: `0.546`, `v7`: `0.543`, `dev-v12`: `0.527`)
+- **Gates**: `api: True`, `quality: True`, `isolation: True`, `all_four_scenarios: True`, `186/186` on time, ready in `57 s`
+- **Workers**: GPU 0/1 busy **`674.4 s / 673.7 s` (`50.0% / 50.0%`, `1,348.1 s` total, `-133.6 s` vs `v8-dev`)**, `0` overflows across `5,727` steps, `0` OOMs (`11.06 GB` peak), `19` live migrations
+
+| scenario | on time | gpu-h | ratio | makespan (`tail` after `max_arr`) | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 0.134 | **1.645** | 240.3 s (`17.8 s`) | 0.37 / 0.48 | 19 s | −0.0026 / 0.0134 |
+| Burst | 56/56 | 0.154 | **3.166** | 277.1 s (`2.1 s`) | 0.38 / 0.41 | 212 s | +0.0002 / 0.0168 |
+| Hetero | 30/30 | 0.188 | **1.240** | 338.7 s (`4.6 s`) | 0.47 / 0.56 | 73 s | +0.0000 / 0.0453 |
+| Tiny | 60/60 | 0.093 | **2.132** | 167.3 s (`11.1 s`) | 0.59 / 0.63 | 42 s | +0.0014 / 0.0689 |

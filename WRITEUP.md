@@ -2,16 +2,14 @@
 
 ## Result
 
-Open-seed harness on Kaggle 2×T4. Verified across `service-v6` (`5afe9ce`, **1.926**, `tiebreak_fast_p95 = 0.546`, ready in `54 s`), `service-v7` (`b090cf9`, **1.911**, `tiebreak_fast_p95 = 0.543`, ready in `57 s`), and `dev-v12` (`99607f3`, **1.919**, **`tiebreak_fast_p95 = 0.527`**, ready in **`26 s`**, **`1,377.1 s`** GPU busy balanced **`49.9% / 50.1%`**, `213 s` Burst wait), plus `dev-v13` `SOUP_LORA_TILE_MAX=512` (`+8.6%` on `tiny_n8`) promoted into `soup-multi-lora-service` **v8**.
+Open-seed harness on Kaggle 2×T4 (`javohirmx/soup-multi-lora-service` **v8**, solution commit `bb869fa`, **`KernelWorkerStatus.COMPLETE`**):
 
-Latest verified full-stand table (`dev-v12` config with `TritonChunkedCE(1024)` + fused `N<=3` QKV/GateUp LoRA; `v8` adds `SOUP_LORA_TILE_MAX=512`):
+**Score 1.927** (`1.9266`; `service-v6`: `1.926`, `service-v7`: `1.911`; pass threshold 1.2), **`tiebreak_fast_p95 = 0.517`** (best yet; `v6`: `0.546`, `v7`: `0.543`), ready in `57 s`. API, quality, and isolation all passed. 186/186 jobs finished on time (`95.9%` of the `2.0088` open-seed 0 ms arrival-schedule ceiling). Zero overflows across 5,727 optimizer steps, zero OOMs (`max_mem_gb = 11.06 GB`), `19` live migrations, and GPU busy times balanced **`674.4 s / 673.7 s` (`50.0% / 50.0%`, `1,348.1 s` total vs `1,481.7 s` in `v8-dev`)**; no round-2 isolation repeat finished suspiciously fast.
 
-**Score 1.919** (`service-v6`: **1.926**, `service-v7`: **1.911**; pass threshold 1.2). API, quality, and isolation all passed. 186/186 jobs finished on time (`95%+` of the `2.0088` open-seed 0 ms arrival-schedule ceiling). Zero overflows across 5,726 optimizer steps, zero OOMs (`max_mem_gb = 11.17 GB`), and no round-2 isolation repeat finished suspiciously fast.
-
-- Steady: 40/40, **1.643×** (`240.7 s` vs `222.5 s` arrival end), fast p50/p95 **0.38/0.48**, batch max wait 21 s, mean/max loss shift −0.0027/0.0141
-- Burst: 56/56, **3.165×** (`277.2 s` vs `275.0 s` arrival end, 99.2% of arrival ceiling), fast p50/p95 **0.40/0.43**, batch max wait **213 s** (`v6`: 267 s), mean/max loss shift +0.0002/0.0169
-- Mixed (hetero): 30/30, **1.240×** (`338.7 s` vs `334.1 s` arrival end, 98.5% of arrival ceiling), fast p50/p95 **0.49/0.57**, batch max wait **78 s**, mean/max loss shift +0.0001/0.0454
-- Tiny: 60/60, **2.103×** (`169.6 s` vs `156.2 s` arrival end), fast p50/p95 0.61/0.64, batch max wait 46 s, mean/max loss shift +0.0014/0.0687
+- Steady: 40/40, **1.645×** (`240.3 s` vs `222.5 s` arrival end), fast p50/p95 **0.37/0.48**, batch max wait **19 s**, mean/max loss shift −0.0026/0.0134
+- Burst: 56/56, **3.166×** (`277.1 s` vs `275.0 s` arrival end, **99.2%** of arrival ceiling), fast p50/p95 **0.38/0.41**, batch max wait **212 s** (`v6`: 267 s), mean/max loss shift +0.0002/0.0168
+- Mixed (hetero): 30/30, **1.240×** (`338.7 s` vs `334.1 s` arrival end, **98.6%** of arrival ceiling), fast p50/p95 **0.47/0.56**, batch max wait **73 s** (`v6`: 86 s), mean/max loss shift +0.0000/0.0453
+- Tiny: 60/60, **2.132×** (`167.3 s` vs `156.2 s` arrival end), fast p50/p95 **0.59/0.63**, batch max wait **42 s** (`v6`: 44 s), mean/max loss shift +0.0014/0.0689
 
 ## How the service works
 
