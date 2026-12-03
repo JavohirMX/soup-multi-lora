@@ -55,7 +55,7 @@ Because jobs are posted in real time at fixed Poisson offsets (`arrival_s`), **n
 
 When `service-v5` left `14–17 s` of batch tails after `max_arr`, our first instinct (Experiments #2–#4) was to pack batch tokens alongside fast steps (`SOUP_BATCH_FILL`) or insert a small batch iteration immediately after a fast step (`SOUP_BATCH_GAP`) whenever fast jobs had `> 45 s` slack.
 
-Two dedicated Kaggle sweeps (`local/sweep-fill/` and `local/sweep-gap/`) proved that **co-scheduling trades SLA safety for negligible throughput**:
+Two dedicated Kaggle sweeps (`--sweep` at `6d4e92a` and `--gap` at `c4ae4e7`, logged in [`EXPERIMENTS.md`](https://github.com/JavohirMX/soup-multi-lora/blob/main/EXPERIMENTS.md)) proved that **co-scheduling trades SLA safety for negligible throughput**:
 - Raising `BATCH_FILL` from `0 → 2048` lifted `Tiny` only modestly (`1.932× → 2.032×`) while exploding `Tiny` **`fast_p95` from `0.72 → 3.18`** (violating the `3×` fast deadline cap except where saved by the `60 s` minimum floor).
 - Even running a separate post-fast `BATCH_GAP=512` inflated `Tiny fast_p95` (`0.80 → 1.55–1.62`) because Tiny steps are launch-bound (`~160 ms`) and a `40+` step fast job repeatedly yields to batch steps.
 - Testing `SOUP_FAST_FILL_TO=384` in `dev-v10` hit the exact same cliff (`Tiny p95 = 0.914`).
@@ -91,12 +91,12 @@ flowchart LR
 
 | Module | Primary Responsibility | Key Symbols & Defaults |
 |---|---|---|
-| [api.py](solution/service/api.py) | HTTP endpoints, 4-thread tokenization, pull queues, work-stealing | `Service`, `validate`, `_dispatch_locked`, `_pop_next_batch_locked` (`_rr`) |
-| [worker.py](solution/service/worker.py) | Per-GPU worker loop, warmup, step selection, steal handler | `worker_main`, `select`, `_pick_stealable`, `warmup` |
-| [engine.py](solution/service/engine.py) | Contiguous `[n_layers, ...]` adapter slabs, fp16 scaling, micro-batching | `Adapter`, `JobRun`, `Engine`, `INIT_SCALE=4096`, `GROWTH_INTERVAL=100` |
-| [model.py](solution/service/model.py) | Fused base weights, compiled leaf ops, hybrid LoRA, `TritonChunkedCE` | `Base`, `Batch`, `_TileGroup` (`tile_max=512`), `TritonChunkedCE` (`1024`), `Forward` |
-| [config.py](solution/service/config.py) | Tuned runtime defaults & env overrides | `MB_TOKENS=4096`, `ITER_TOKENS=4096`, `DISPATCH_CAP=6144`, `CE_CHUNK=1024` |
-| [formatting.py](solution/service/formatting.py) / [export.py](solution/service/export.py) | Exact Soup tokenization/labels & strict 2-file PEFT tar export | `Formatter`, `build_tar`, `write_tar` |
+| [`api.py`](https://github.com/JavohirMX/soup-multi-lora/blob/bb869faa6b1ba877d52522aa61619769d3929c1e/solution/service/api.py) | HTTP endpoints, 4-thread tokenization, pull queues, work-stealing | `Service`, `validate`, `_dispatch_locked`, `_pop_next_batch_locked` (`_rr`) |
+| [`worker.py`](https://github.com/JavohirMX/soup-multi-lora/blob/bb869faa6b1ba877d52522aa61619769d3929c1e/solution/service/worker.py) | Per-GPU worker loop, warmup, step selection, steal handler | `worker_main`, `select`, `_pick_stealable`, `warmup` |
+| [`engine.py`](https://github.com/JavohirMX/soup-multi-lora/blob/bb869faa6b1ba877d52522aa61619769d3929c1e/solution/service/engine.py) | Contiguous `[n_layers, ...]` adapter slabs, fp16 scaling, micro-batching | `Adapter`, `JobRun`, `Engine`, `INIT_SCALE=4096`, `GROWTH_INTERVAL=100` |
+| [`model.py`](https://github.com/Javohirmx/soup-multi-lora/blob/bb869faa6b1ba877d52522aa61619769d3929c1e/solution/service/model.py) | Fused base weights, compiled leaf ops, hybrid LoRA, `TritonChunkedCE` | `Base`, `Batch`, `_TileGroup` (`tile_max=512`), `TritonChunkedCE` (`1024`), `Forward` |
+| [`config.py`](https://github.com/Javohirmx/soup-multi-lora/blob/bb869faa6b1ba877d52522aa61619769d3929c1e/solution/service/config.py) | Tuned runtime defaults & env overrides | `MB_TOKENS=4096`, `ITER_TOKENS=4096`, `DISPATCH_CAP=6144`, `CE_CHUNK=1024` |
+| [`formatting.py`](https://github.com/Javohirmx/soup-multi-lora/blob/bb869faa6b1ba877d52522aa61619769d3929c1e/solution/service/formatting.py) / [`export.py`](https://github.com/JavohirMX/soup-multi-lora/blob/bb869faa6b1ba877d52522aa61619769d3929c1e/solution/service/export.py) | Exact Soup tokenization/labels & strict 2-file PEFT tar export | `Formatter`, `build_tar`, `write_tar` |
 
 ---
 
@@ -145,7 +145,7 @@ Total HBM traffic per `2,048` answer tokens drops **`4.6×` (`23.03 GB → 4.98 
 - **Verification & Reproduction**:
   - Local CPU suite (`HF_HUB_OFFLINE=1 uv run pytest -v`): **`23 passed`** (Soup formatting parity, HF+PEFT parity for `N=1`, `N=2` fused QKV/GateUp, and `N=4` stacked `bmm`, micro-batch/garbage isolation, cross-GPU migration roundtrip `< 1e-6`, PEFT tar load, LRSF/EDF/steal scheduler tests, `SOUP_LEN_JITTER` coverage).
   - Regenerate notebook: `uv run python tools/make_notebook.py --commit bb869faa6b1ba877d52522aa61619769d3929c1e --user javohirmx --mode full`
-  - Regenerate figures: `uv run --with matplotlib python tools/make_writeup_charts.py`
+  - Regenerate figures from downloaded Kaggle kernel outputs (`local/`): `uv run --with matplotlib python tools/make_writeup_charts.py`
 
 ---
 
@@ -159,9 +159,9 @@ Every open-seed stand, sweep, and T4 microbenchmark (`v5` `1.821` → `v6` `1.92
 | 2 | Saving per-token `lse` and shrinking `CE_CHUNK` to `256` speeds up PyTorch `ChunkedCE` | `bench.py` `mb` (`v8` `512` vs `v10` `256`) + full stands | `mb=4096` rose `2936 → 3361 tok/s` (`+14.5%`), peak `11.61 → 10.92 GB` | Confirmed |
 | 3 | 128-token length-bucketed micro-batching suffices without cross-example packing | Full open-seed stands (`v6`–`v8`) | `186/186` in SLA, Score `1.911–1.927` | Confirmed |
 | 4 | Gradient checkpointing enables a larger token budget that outweighs recompute | `bench.py` `mb` with/without `grad_ckpt` | No ckpt `4096`: `3361 tok/s`; ckpt `12288`: `1635 tok/s` (`5.44 GB`) | Rejected |
-| 5 | Co-scheduling batch tokens inside fast steps (`BATCH_FILL ∈ {1024..4096}`) beats pure fast (`0`) | `local/sweep-fill/` (`Steady/Tiny`) + `probes-5` (`fill=2048` full stand) | `fill=2048` raised Tiny `1.932 → 2.032×`, **but** blew Tiny `fast_p95` `0.72 → 3.18` (`1.823` full-stand p95) | Rejected |
-| 6 | Running a separate capped batch step after fast (`BATCH_GAP ∈ {512, 1024}`) recovers tail safely | `local/sweep-gap/` repeated drives (`gap=0, 512, 1024`) | `gap=1024` gained `< 3 s` (`181.5–182.1 s` vs `184.8 s`) while blowing Tiny `p95` `0.80 → 1.79–1.84` | Rejected |
-| 7 | Topping up tiny fast steps with small batch steps (`FAST_FILL_TO=384`) protects `p95` | `dev-v10` 3-config sweep (`cfg-c-topup-5120`, `local/dev-v10/`) | Tiny reached `2.118×`, **but** `fast_p95` hit `0.914` (rejected by `0.85` gate) | Rejected |
+| 5 | Co-scheduling batch tokens inside fast steps (`BATCH_FILL ∈ {1024..4096}`) beats pure fast (`0`) | `--sweep` (`6d4e92a`, Steady/Tiny) + `--probes` (`44b0f9e`, `fill=2048` full stand) | `fill=2048` raised Tiny `1.932 → 2.032×`, **but** blew Tiny `fast_p95` `0.72 → 3.18` (`1.823` full-stand p95) | Rejected |
+| 6 | Running a separate capped batch step after fast (`BATCH_GAP ∈ {512, 1024}`) recovers tail safely | `--gap` repeated drives (`c4ae4e7`, `gap=0, 512, 1024`) | `gap=1024` gained `< 3 s` (`181.5–182.1 s` vs `184.8 s`) while blowing Tiny `p95` `0.80 → 1.79–1.84` | Rejected |
+| 7 | Topping up tiny fast steps with small batch steps (`FAST_FILL_TO=384`) protects `p95` | `dev-v10` `--exp-suite` (`7f37f69`, `cfg-c-topup-5120`) | Tiny reached `2.118×`, **but** `fast_p95` hit `0.914` (rejected by `0.85` gate) | Rejected |
 | 8 | Splitting the Mixed tail job across both GPUs cuts makespan | Measured Mixed arrival horizon (`334.1 s` last arrival vs `338.7 s` finish) | Within `1.4%` (`98.6%`) of the `0 ms` arrival ceiling | Not used |
 | 9 | Per-adapter `INIT_SCALE=4096` + `GROWTH_INTERVAL=100` eliminates overflow retries cleanly | Full stands (`stand_quality.py` + `/v1/stats`) | `0` overflows across `5,727` steps (`v8`, down from `18` at `65536`); mean Δ `−0.0026..+0.0014` | Confirmed |
 | 10 | fp16 compute on fp32 contiguous LoRA slabs matches PEFT quality | CPU parity (`< 1e-3` grads) + 186-adapter `quality.json` | Max Δ `+0.0689` (`< 0.10`), scenario mean Δ `≤ +0.0014` (`≤ 0.01`) | Confirmed |
