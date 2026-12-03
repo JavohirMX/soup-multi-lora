@@ -10,6 +10,7 @@ import re
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -346,12 +347,175 @@ def chart_4_kernels_and_quality():
     plt.close(fig)
 
 
+def chart_0_thumbnail():
+    """Generate exact 560x280 px Kaggle card/thumbnail image."""
+    fig = plt.figure(figsize=(5.6, 2.8), dpi=100)
+    fig.patch.set_facecolor(SLATE)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_facecolor(SLATE)
+    ax.axis("off")
+
+    # Top accent stripe
+    ax.add_patch(FancyBboxPatch((0.0, 0.965), 1.0, 0.035, boxstyle="square,pad=0", facecolor=TEAL, edgecolor="none"))
+    ax.add_patch(FancyBboxPatch((0.62, 0.965), 0.38, 0.035, boxstyle="square,pad=0", facecolor=BLUE, edgecolor="none"))
+
+    # Badge
+    ax.add_patch(FancyBboxPatch((0.045, 0.81), 0.56, 0.095, boxstyle="round,pad=0.008,rounding_size=0.025",
+                                facecolor="#1E293B", edgecolor="#334155", linewidth=0.9))
+    ax.text(0.325, 0.858, "2x TESLA T4  ·  QWEN3-0.6B  ·  SERVICE-V8",
+            ha="center", va="center", fontsize=7.6, fontweight="bold", color="#2DD4BF")
+
+    # Title & subtitle
+    ax.text(0.045, 0.705, "Packed Multi-LoRA Fine-Tuning Service",
+            ha="left", va="center", fontsize=14.0, fontweight="bold", color="white")
+    ax.text(0.045, 0.595, "Triton In-Place fp16 CE · Pull-Queues · Live Work-Stealing",
+            ha="left", va="center", fontsize=8.2, color="#94A3B8")
+
+    # Three KPI cards on bottom-left
+    kpis = [
+        (0.045, "1.927", "Open-Seed Score", "#2DD4BF"),
+        (0.242, "95.9%", "0 ms Arrival Ceiling", "#60A5FA"),
+        (0.439, "0.517", "Fast p95 Slowdown", "#C084FC"),
+    ]
+    for kx, val, lbl, col in kpis:
+        ax.add_patch(FancyBboxPatch((kx, 0.175), 0.175, 0.31, boxstyle="round,pad=0.008,rounding_size=0.025",
+                                    facecolor="#1E293B", edgecolor="#334155", linewidth=0.9))
+        ax.text(kx + 0.0875, 0.365, val, ha="center", va="center", fontsize=14.8, fontweight="bold", color=col)
+        ax.text(kx + 0.0875, 0.232, lbl, ha="center", va="center", fontsize=6.5, color="#CBD5E1")
+
+    # Mini progression chart on right
+    ax.add_patch(FancyBboxPatch((0.648, 0.175), 0.307, 0.355, boxstyle="round,pad=0.008,rounding_size=0.025",
+                                facecolor="#1E293B", edgecolor="#334155", linewidth=0.9))
+    ax.text(0.801, 0.492, "Score vs Ceiling (2.01)", ha="center", va="center", fontsize=7.0, fontweight="bold", color="#E2E8F0")
+
+    mini_vals = [("Ref", 1.000, "#64748B"), ("Gate", 1.200, "#94A3B8"), ("v5", 1.821, BLUE), ("v8", 1.927, "#2DD4BF")]
+    base_y, max_h = 0.225, 0.215
+    ceil_y = base_y + max_h * (2.009 / 2.25)
+    ax.plot([0.668, 0.935], [ceil_y, ceil_y], linestyle="--", linewidth=0.9, color="#F87171", zorder=3)
+    for i, (name, val, col) in enumerate(mini_vals):
+        bx = 0.684 + i * 0.062
+        bh = max_h * (val / 2.25)
+        ax.add_patch(FancyBboxPatch((bx, base_y), 0.042, bh, boxstyle="round,pad=0,rounding_size=0.008",
+                                    facecolor=col, edgecolor="none", zorder=2))
+        ax.text(bx + 0.021, base_y - 0.024, name, ha="center", va="center", fontsize=6.2, color="#94A3B8")
+        ax.text(bx + 0.021, base_y + bh * 0.55 if val > 1.7 else base_y + bh + 0.017,
+                f"{val:.2f}", ha="center", va="center", fontsize=5.8,
+                fontweight="bold" if name == "v8" else "normal",
+                color=SLATE if name == "v8" else ("white" if val > 1.7 else "#CBD5E1"), zorder=4)
+
+    # Bottom footer
+    ax.text(0.045, 0.072, "186/186 SLA  ·  0 Quality/Isolation Fails  ·  674.4s / 673.7s GPU Balance  ·  19 Steals",
+            ha="left", va="center", fontsize=7.3, color="#94A3B8")
+
+    out_path = os.path.join(OUT_DIR, "00_thumbnail_560x280.png")
+    fig.savefig(out_path, dpi=100)
+    plt.close(fig)
+
+
+def _draw_arch_box(ax, x, y, w, h, title, body, fc="#FFFFFF", ec="#CBD5E1", title_col=SLATE, body_col=MUTED, lw=1.3):
+    ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle="round,pad=0.008,rounding_size=0.018",
+                                facecolor=fc, edgecolor=ec, linewidth=lw, zorder=2))
+    ax.text(x + w / 2, y + h - 0.045, title, ha="center", va="top",
+            fontsize=9.3, fontweight="bold", color=title_col, zorder=3)
+    ax.text(x + w / 2, y + (h - 0.065) / 2, body, ha="center", va="center",
+            fontsize=7.9, color=body_col, linespacing=1.38, zorder=3)
+
+
+def _draw_arch_arrow(ax, p1, p2, label="", col=MUTED, rad=0.0, lw=1.6, ls="-", l_off=(0, 0.028), arrowstyle="-|>"):
+    arr = FancyArrowPatch(p1, p2, connectionstyle=f"arc3,rad={rad}",
+                          arrowstyle=arrowstyle, mutation_scale=13,
+                          linewidth=lw, linestyle=ls, color=col, zorder=4)
+    ax.add_patch(arr)
+    if label:
+        mx = (p1[0] + p2[0]) / 2 + l_off[0]
+        my = (p1[1] + p2[1]) / 2 + l_off[1]
+        ax.text(mx, my, label, ha="center", va="center", fontsize=7.4, fontweight="bold", color=col,
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.92, pad=1.2), zorder=5)
+
+
+def chart_5_architecture_diagram():
+    """Fig 5: Clean system architecture diagram for Kaggle Writeup (replaces Mermaid)."""
+    fig = plt.figure(figsize=(13.2, 6.5), dpi=220)
+    fig.patch.set_facecolor("white")
+    ax = fig.add_axes([0.01, 0.02, 0.98, 0.94])
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.axis("off")
+
+    ax.text(0.50, 0.975, "Dual-GPU Packed Multi-LoRA Architecture & Work-Stealing Pipeline (service-v8)",
+            ha="center", va="top", fontsize=12.8, fontweight="bold", color=SLATE)
+    ax.text(0.50, 0.932, "Central pull-queue dispatch, idle cross-GPU migration, compiled leaf ops, and Triton in-place fp16 Cross-Entropy",
+            ha="center", va="top", fontsize=8.8, color=MUTED)
+
+    # Column 1: Client + Ingress
+    _draw_arch_box(ax, 0.02, 0.43, 0.155, 0.34, "Harness / Clients",
+                   "HTTP + Bearer Auth\n\nPOST /v1/jobs\nGET /v1/jobs/{id}\nGET .../adapter\nGET /v1/stats",
+                   fc="#F8FAFC", ec="#94A3B8")
+
+    # Column 2: Coordinator & Queues
+    _draw_arch_box(ax, 0.215, 0.59, 0.195, 0.27, "FastAPI Coordinator (api.py)",
+                   "• Bound validation & uuid4 + token\n• Uniform 404 isolation boundary\n• 4-thread Soup Formatter\n  (soup-cli==0.78.0 parity)",
+                   fc="#EFF6FF", ec=BLUE, title_col=BLUE, lw=1.5)
+    _draw_arch_box(ax, 0.215, 0.21, 0.195, 0.30, "Central Priority Queues",
+                   "pending_fast (EDF)\n→ Immediate dispatch to GPU\n   with fewest fast tokens (+ _rr)\n\npending_batch (Lazy Pull)\n→ Pull ≤ 6144 tok/step when idle\n→ LRSF (>120s slack) → EDF",
+                   fc="#F0FDFA", ec=TEAL, title_col=TEAL, lw=1.5)
+
+    # Column 3: Workers + Packed Engine
+    _draw_arch_box(ax, 0.47, 0.55, 0.315, 0.32, "Worker 0 · cuda:0 (674.4s busy, 50.0%)",
+                   "Frozen fp16 Qwen3-0.6B (1× per GPU) + Contiguous [28,…] fp32 LoRA\n"
+                   "• Base Fusion: qkv_proj & gate_up_proj + compiled RMS / RoPE / SiLU\n"
+                   "• Hybrid LoRA: _TileGroup (tile=512, Tiny) | Fused N≤3 F.linear\n"
+                   "• TritonChunkedCE (chunk=1024, in-place fp16, 4.6× less HBM)\n"
+                   "• Per-adapter AdamW + GradScaler (scale=4096, 0 overflows)",
+                   fc="#FFFFFF", ec=SLATE, title_col=SLATE, lw=1.6)
+    _draw_arch_box(ax, 0.47, 0.14, 0.315, 0.32, "Worker 1 · cuda:1 (673.7s busy, 50.0%)",
+                   "Frozen fp16 Qwen3-0.6B (1× per GPU) + Contiguous [28,…] fp32 LoRA\n"
+                   "• Base Fusion: qkv_proj & gate_up_proj + compiled RMS / RoPE / SiLU\n"
+                   "• Hybrid LoRA: _TileGroup (tile=512, Tiny) | Fused N≤3 F.linear\n"
+                   "• TritonChunkedCE (chunk=1024, in-place fp16, 4.6× less HBM)\n"
+                   "• Per-adapter AdamW + GradScaler (scale=4096, 0 overflows)",
+                   fc="#FFFFFF", ec=SLATE, title_col=SLATE, lw=1.6)
+
+    # Column 4: Export Store
+    _draw_arch_box(ax, 0.845, 0.37, 0.135, 0.30, "PEFT .tar Export",
+                   "/tmp/soup-adapters\n\nStrictly 2 root files:\n• adapter_config.json\n• adapter_model.\n  safetensors\n\nImmediate GPU free",
+                   fc="#FAF5FF", ec=PURPLE, title_col=PURPLE, lw=1.5)
+
+    # Arrows
+    _draw_arch_arrow(ax, (0.175, 0.67), (0.215, 0.71), "Jobs", col=BLUE, l_off=(0, 0.03))
+    _draw_arch_arrow(ax, (0.3125, 0.59), (0.3125, 0.51), "Enqueue", col=SLATE, l_off=(0.042, 0.0))
+    _draw_arch_arrow(ax, (0.41, 0.43), (0.47, 0.68), "Fast / Pull", col=TEAL, l_off=(-0.015, 0.045))
+    _draw_arch_arrow(ax, (0.41, 0.30), (0.47, 0.27), "Fast / Pull", col=TEAL, l_off=(-0.004, -0.038))
+    _draw_arch_arrow(ax, (0.6275, 0.55), (0.6275, 0.46),
+                     "Live Idle Work-Stealing (19 migrations: JobRun + fp32 slabs + AdamW)",
+                     col=AMBER, ls="--", lw=1.8, l_off=(0.0, 0.0), arrowstyle="<|-|>")
+    _draw_arch_arrow(ax, (0.785, 0.69), (0.845, 0.57), "Write .tar", col=PURPLE, l_off=(0.002, 0.042))
+    _draw_arch_arrow(ax, (0.785, 0.29), (0.845, 0.46), "Write .tar", col=PURPLE, l_off=(0.002, -0.042))
+
+    # Clean orthogonal return bus below Worker 1 so nothing overlaps any box
+    bus_x = [0.9125, 0.9125, 0.0975, 0.0975]
+    bus_y = [0.37, 0.055, 0.055, 0.422]
+    ax.plot(bus_x[:-1], bus_y[:-1], color=MUTED, linewidth=1.6, zorder=4)
+    _draw_arch_arrow(ax, (0.0975, 0.055), (0.0975, 0.43), "", col=MUTED, lw=1.6)
+    ax.text(0.505, 0.055, "GET /v1/jobs/{id}/adapter (Bearer-checked 2-file PEFT .tar download)",
+            ha="center", va="center", fontsize=8.0, fontweight="bold", color=MUTED,
+            bbox=dict(facecolor="white", edgecolor="#CBD5E1", boxstyle="round,pad=0.35"), zorder=5)
+
+    out_path = os.path.join(OUT_DIR, "05_architecture_diagram.png")
+    fig.savefig(out_path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
+    chart_0_thumbnail()
     chart_1_trajectory_and_ceiling()
     chart_2_pareto_frontier()
     chart_3_v8_timeline()
     chart_4_kernels_and_quality()
+    chart_5_architecture_diagram()
     for fn in sorted(os.listdir(OUT_DIR)):
         p = os.path.join(OUT_DIR, fn)
         print("Wrote", p, os.path.getsize(p), "bytes")
