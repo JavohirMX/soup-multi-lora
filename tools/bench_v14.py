@@ -218,9 +218,9 @@ def _probe_static_cudagraph(base: Base, out: dict, synth_job):
     prev_ce = os.environ.get("SOUP_CE_MODE")
     try:
         os.environ["SOUP_CE_MODE"] = "vocab"
-        for cg_ce in ("vocab", "triton"):
+        for cg_ce in ("vocab",):
             os.environ["SOUP_CG_CE"] = cg_ce
-            for bs, L, r in ((1, 128, 16), (1, 128, 8), (1, 256, 16)):
+            for bs, L, r in ((1, 128, 16), (1, 128, 8), (1, 256, 16), (2, 128, 16), (2, 256, 16)):
                 try:
                     os.environ["SOUP_N1_GRAPH"] = "0"
                     e_eager = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)

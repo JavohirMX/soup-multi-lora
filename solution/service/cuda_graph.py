@@ -26,18 +26,24 @@ from .model import (
 
 
 class _StaticAdapterProxy:
-    """Adapter-like view exposing pre-allocated static fp16 slabs for graph capture."""
+    """Adapter-like view exposing pre-allocated static fp32 leaf slabs for CUDA Graph capture.
+
+    Leaf parameters and gradients stay in fp32 (matching Adapter.cast()) so fp16 matmul
+    backward casts gradients to fp32 before accumulation, preventing fp16 >65504 overflows
+    when loss_scale / ntok is large on small batches.
+    """
 
     def __init__(self, r_max: int, base: Base):
-        dev, dt = base.device, base.dtype
+        dev = base.device
         self.r = r_max
         self.targets = set(TARGETS)
+        self.scale_buf = torch.ones((), device=dev, dtype=torch.float32)
         self.A_slabs: dict[str, torch.Tensor] = {}
         self.B_slabs: dict[str, torch.Tensor] = {}
         for t in TARGETS:
             out_d, in_d = base.shapes[t]
-            a = torch.zeros(base.n_layers, r_max, in_d, device=dev, dtype=dt, requires_grad=True)
-            b = torch.zeros(base.n_layers, out_d, r_max, device=dev, dtype=dt, requires_grad=True)
+            a = torch.zeros(base.n_layers, r_max, in_d, device=dev, dtype=torch.float32, requires_grad=True)
+            b = torch.zeros(base.n_layers, out_d, r_max, device=dev, dtype=torch.float32, requires_grad=True)
             a.grad = torch.zeros_like(a)
             b.grad = torch.zeros_like(b)
             self.A_slabs[t] = a
@@ -51,6 +57,7 @@ class _StaticAdapterProxy:
     def load_from(self, adapter):
         r = adapter.r
         with torch.no_grad():
+            self.scale_buf.fill_(float(adapter.scale))
             for t in TARGETS:
                 a_src = adapter.A_slabs[t]
                 b_src = adapter.B_slabs[t]
@@ -59,16 +66,15 @@ class _StaticAdapterProxy:
                 if r < self.r:
                     a_dst.zero_()
                     b_dst.zero_()
-                a_dst[:, :r, :].copy_(a_src.to(a_dst.dtype))
-                b_dst[:, :, :r].copy_((b_src * adapter.scale).to(b_dst.dtype))
+                a_dst[:, :r, :].copy_(a_src)
+                b_dst[:, :, :r].copy_(b_src)
 
     def copy_grads_to(self, adapter):
         r = adapter.r
-        scale = adapter.scale
         with torch.no_grad():
             for t in TARGETS:
-                ag = self.A_slabs[t].grad[:, :r, :].float()
-                bg = self.B_slabs[t].grad[:, :, :r].float() * scale
+                ag = self.A_slabs[t].grad[:, :r, :]
+                bg = self.B_slabs[t].grad[:, :, :r]
                 a_p = adapter.A_slabs[t]
                 b_p = adapter.B_slabs[t]
                 if a_p.grad is None:
@@ -82,7 +88,7 @@ class _StaticAdapterProxy:
 
 
 class StaticGraphRunner:
-    """Captures and replays N=1 B=1 (L in {128,256}) fwd+bwd graphs with static leaf buffers."""
+    """Captures and replays N=1 B in {1,2} (L in {128,256}) fwd+bwd graphs with fp32 static leaf buffers."""
 
     def __init__(self, base: Base, ce_chunk: int = 1024, r_max: int = 16):
         self.base = base
@@ -91,6 +97,7 @@ class StaticGraphRunner:
         self.enabled = base.device.type == "cuda" and base.dtype == torch.float16
         raw_b = os.environ.get("SOUP_N1_BUCKETS", "128,256")
         self.allowed_L = tuple(sorted(int(x) for x in raw_b.split(",") if x.strip()))
+        self.max_B = int(os.environ.get("SOUP_CG_MAX_B", "2"))
         self.proxy = _StaticAdapterProxy(r_max, base) if self.enabled else None
         self.buckets: dict[tuple[int, int], dict] = {}
         self.failed_buckets: set[tuple[int, int]] = set()
@@ -102,7 +109,7 @@ class StaticGraphRunner:
         if s["r"] > self.r_max or set(s["targets"]) != set(TARGETS):
             return None
         B = len(rows)
-        if B != 1:
+        if B < 1 or B > self.max_B:
             return None
         L_max = max(len(r[1]) for r in rows)
         L_cap = next((L for L in self.allowed_L if L_max <= L), None)
@@ -112,19 +119,25 @@ class StaticGraphRunner:
 
     def _static_hidden(self, ids_buf, cos_buf, sin_buf, B: int, L_cap: int):
         m = self.base
+        dt = m.dtype
         T = B * L_cap
         h = F.embedding(ids_buf, m.embed)
         px = self.proxy
+        sc = px.scale_buf
+        # Cast fp32 static LoRA slabs once per forward (matches Adapter.cast() exact fp32 grad accumulation)
+        a_qkv_all = torch.cat([px.A_slabs["q_proj"], px.A_slabs["k_proj"], px.A_slabs["v_proj"]], dim=1).to(dt)
+        a_gu_all = torch.cat([px.A_slabs["gate_proj"], px.A_slabs["up_proj"]], dim=1).to(dt)
+        half_A = {t: px.A_slabs[t].to(dt) for t in ("o_proj", "down_proj")}
+        half_B = {t: (px.B_slabs[t] * sc).to(dt) for t in TARGETS}
         for li in range(m.n_layers):
             P = m.layers[li]
             x = _rms_impl(h, P["in_norm"], m.eps)
             qkv = F.linear(x, P["qkv_proj"])
             q, k, v = qkv.split([m.q_dim, m.kv_dim, m.kv_dim], dim=-1)
-            w_qkv = torch.cat([px.A_slabs["q_proj"][li], px.A_slabs["k_proj"][li], px.A_slabs["v_proj"][li]], dim=0)
-            hq, hk, hv = F.linear(x, w_qkv).split(self.r_max, dim=-1)
-            q = q + F.linear(hq, px.B_slabs["q_proj"][li])
-            k = k + F.linear(hk, px.B_slabs["k_proj"][li])
-            v = v + F.linear(hv, px.B_slabs["v_proj"][li])
+            hq, hk, hv = F.linear(x, a_qkv_all[li]).split(self.r_max, dim=-1)
+            q = q + F.linear(hq, half_B["q_proj"][li])
+            k = k + F.linear(hk, half_B["k_proj"][li])
+            v = v + F.linear(hv, half_B["v_proj"][li])
 
             q = q.view(T, m.n_heads, m.head_dim)
             k = k.view(T, m.n_kv, m.head_dim)
@@ -140,18 +153,17 @@ class StaticGraphRunner:
             o = F.scaled_dot_product_attention(q4, k4, v4, is_causal=True, enable_gqa=m.use_gqa)
             o = o.transpose(1, 2).reshape(T, m.q_dim)
 
-            o_lin = F.linear(o, P["o_proj"]) + F.linear(F.linear(o, px.A_slabs["o_proj"][li]), px.B_slabs["o_proj"][li])
+            o_lin = F.linear(o, P["o_proj"]) + F.linear(F.linear(o, half_A["o_proj"][li]), half_B["o_proj"][li])
             h = h + o_lin
 
             x = _rms_impl(h, P["post_norm"], m.eps)
             gu = F.linear(x, P["gate_up_proj"])
             g, u = gu.chunk(2, dim=-1)
-            w_gu = torch.cat([px.A_slabs["gate_proj"][li], px.A_slabs["up_proj"][li]], dim=0)
-            hg, hu = F.linear(x, w_gu).split(self.r_max, dim=-1)
-            g = g + F.linear(hg, px.B_slabs["gate_proj"][li])
-            u = u + F.linear(hu, px.B_slabs["up_proj"][li])
+            hg, hu = F.linear(x, a_gu_all[li]).split(self.r_max, dim=-1)
+            g = g + F.linear(hg, half_B["gate_proj"][li])
+            u = u + F.linear(hu, half_B["up_proj"][li])
             act = _silu_mul_impl(torch.cat([g, u], dim=-1))
-            d_lin = F.linear(act, P["down_proj"]) + F.linear(F.linear(act, px.A_slabs["down_proj"][li]), px.B_slabs["down_proj"][li])
+            d_lin = F.linear(act, P["down_proj"]) + F.linear(F.linear(act, half_A["down_proj"][li]), half_B["down_proj"][li])
             h = h + d_lin
         return _rms_impl(h, m.norm, m.eps)
 
@@ -222,8 +234,9 @@ class StaticGraphRunner:
     def warmup_common(self):
         if not self.enabled:
             return
-        for L_cap in self.allowed_L:
-            self._get_or_capture(1, L_cap)
+        for B in range(1, self.max_B + 1):
+            for L_cap in self.allowed_L:
+                self._get_or_capture(B, L_cap)
 
     def run_step(self, job, rows, weight: float) -> float | None:
         """Run one N=1 step via static CUDA Graph. Returns total raw loss sum or None on fallback."""

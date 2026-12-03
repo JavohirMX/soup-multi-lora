@@ -223,31 +223,35 @@ class _SplitHelperAdapter:
         self.device = base.device
         self.A_slabs: dict[str, torch.Tensor] = {}
         self.B_slabs: dict[str, torch.Tensor] = {}
-        self._half_A: dict[str, torch.Tensor] = {}
-        self._half_B: dict[str, torch.Tensor] = {}
+        self._half_A: dict[str, torch.Tensor] | None = None
+        self._half_B: dict[str, torch.Tensor] | None = None
+        self._half_A_qkv: torch.Tensor | None = None
+        self._half_A_gu: torch.Tensor | None = None
         for t in TARGETS:
             if t not in self.targets:
                 continue
-            a = weights_half["A"][t].to(device=self.device, dtype=self.dtype).requires_grad_()
-            b = weights_half["B"][t].to(device=self.device, dtype=self.dtype).requires_grad_()
-            self.A_slabs[t] = a
-            self.B_slabs[t] = b
-            self._half_A[t] = a
-            self._half_B[t] = b
-        self._half_A_qkv = (
-            torch.cat([self._half_A["q_proj"], self._half_A["k_proj"], self._half_A["v_proj"]], dim=1)
-            if {"q_proj", "k_proj", "v_proj"} <= self.targets else None
-        )
-        self._half_A_gu = (
-            torch.cat([self._half_A["gate_proj"], self._half_A["up_proj"]], dim=1)
-            if {"gate_proj", "up_proj"} <= self.targets else None
-        )
+            self.A_slabs[t] = weights_half["A"][t].to(device=self.device, dtype=torch.float32).requires_grad_()
+            self.B_slabs[t] = weights_half["B"][t].to(device=self.device, dtype=torch.float32).requires_grad_()
 
     def cast(self):
-        pass
+        self._half_A = {t: slab.to(self.dtype) for t, slab in self.A_slabs.items()}
+        self._half_B = {t: slab.to(self.dtype) for t, slab in self.B_slabs.items()}
+        if "q_proj" in self._half_A and "k_proj" in self._half_A and "v_proj" in self._half_A:
+            self._half_A_qkv = torch.cat(
+                [self._half_A["q_proj"], self._half_A["k_proj"], self._half_A["v_proj"]], dim=1
+            )
+        else:
+            self._half_A_qkv = None
+        if "gate_proj" in self._half_A and "up_proj" in self._half_A:
+            self._half_A_gu = torch.cat([self._half_A["gate_proj"], self._half_A["up_proj"]], dim=1)
+        else:
+            self._half_A_gu = None
 
     def uncast(self):
-        pass
+        self._half_A = None
+        self._half_B = None
+        self._half_A_qkv = None
+        self._half_A_gu = None
 
     def half_weights(self, li: int, name: str):
         if name not in self._half_A:

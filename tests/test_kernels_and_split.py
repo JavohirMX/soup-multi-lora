@@ -244,37 +244,46 @@ def test_static_graph_bucket_gating_and_overflow_guard(cpu_env, monkeypatch):
     jr.overflows = 1
     assert runner.can_run(jr, row_short) is None
 
-    # CPU math parity of _static_hidden + _StaticAdapterProxy on r=8 with L_cap=128
-    jr_e = JobRun(copy.deepcopy(spec))
-    jr_s = JobRun(copy.deepcopy(spec))
-    eng = Engine(base, ce_chunk=128)
-    eng.iterate([jr_e])
-    jr_s.adapter = Adapter(spec["r"], spec["alpha"], spec["targets"], spec["lr"], spec["seed"], base)
-    r_ent = jr_s.row_entry(0, jr_s.steps[0][0])
-    wt = jr_s.adapter.loss_scale / jr_s.ntok[jr_s.steps[0][0]]
-    L_cap = 128
-    n_pred = L_cap - 1
-    ids_buf = torch.tensor(r_ent[1] + [0] * (L_cap - len(r_ent[1])), dtype=torch.long)
-    p_off, p_tgt = r_ent[3], r_ent[4]
-    k_n = len(p_off)
-    pred_buf = torch.tensor(p_off + [0] * (n_pred - k_n), dtype=torch.long)
-    tgt_buf = torch.tensor(p_tgt + [0] * (n_pred - k_n), dtype=torch.long)
-    wts_buf = torch.tensor([wt] * k_n + [0.0] * (n_pred - k_n), dtype=torch.float32)
-    pos = torch.arange(L_cap, dtype=torch.long)
-    cos_buf, sin_buf = base.cos[pos][:, None, :].contiguous(), base.sin[pos][:, None, :].contiguous()
+    # CPU math parity of _static_hidden + _StaticAdapterProxy on r=8 with L_cap=128 (B=1 and B=2)
+    for b_cnt in (1, 2):
+        spec_b = _make_spec(fmt, bs=b_cnt, epochs=1, targets=list(TARGETS), r=8)
+        jr_e = JobRun(copy.deepcopy(spec_b))
+        jr_s = JobRun(copy.deepcopy(spec_b))
+        eng = Engine(base, ce_chunk=128)
+        eng.iterate([jr_e])
+        jr_s.adapter = Adapter(spec_b["r"], spec_b["alpha"], spec_b["targets"], spec_b["lr"], spec_b["seed"], base)
+        idxs = jr_s.steps[0]
+        r_ents = [jr_s.row_entry(0, i) for i in idxs]
+        ntok_tot = sum(jr_s.ntok[i] for i in idxs)
+        wt = jr_s.adapter.loss_scale / ntok_tot
+        L_cap = 128
+        n_pred = b_cnt * (L_cap - 1)
+        ids_host = [0] * (b_cnt * L_cap)
+        p_off, p_tgt = [], []
+        for b, re in enumerate(r_ents):
+            ids_host[b * L_cap:b * L_cap + len(re[1])] = re[1]
+            p_off.extend(b * L_cap + o for o in re[3])
+            p_tgt.extend(re[4])
+        ids_buf = torch.tensor(ids_host, dtype=torch.long)
+        k_n = len(p_off)
+        pred_buf = torch.tensor(p_off + [0] * (n_pred - k_n), dtype=torch.long)
+        tgt_buf = torch.tensor(p_tgt + [0] * (n_pred - k_n), dtype=torch.long)
+        wts_buf = torch.tensor([wt] * k_n + [0.0] * (n_pred - k_n), dtype=torch.float32)
+        pos = torch.arange(L_cap, dtype=torch.long).repeat(b_cnt)
+        cos_buf, sin_buf = base.cos[pos][:, None, :].contiguous(), base.sin[pos][:, None, :].contiguous()
 
-    runner.proxy.load_from(jr_s.adapter)
-    runner.proxy.zero_grads()
-    h = runner._static_hidden(ids_buf, cos_buf, sin_buf, 1, L_cap).index_select(0, pred_buf)
-    losses = ChunkedCE.apply(h, base.lm_head, tgt_buf, 128)
-    (losses * wts_buf).sum().backward()
-    runner.proxy.copy_grads_to(jr_s.adapter)
-    eng._apply_step_updates([jr_s], {0: k_n}, losses[:k_n].sum().unsqueeze(0))
+        runner.proxy.load_from(jr_s.adapter)
+        runner.proxy.zero_grads()
+        h = runner._static_hidden(ids_buf, cos_buf, sin_buf, b_cnt, L_cap).index_select(0, pred_buf)
+        losses = ChunkedCE.apply(h, base.lm_head, tgt_buf, 128)
+        (losses * wts_buf).sum().backward()
+        runner.proxy.copy_grads_to(jr_s.adapter)
+        eng._apply_step_updates([jr_s], {0: k_n}, losses[:k_n].sum().unsqueeze(0))
 
-    p_e = torch.cat([p.detach().flatten() for p in jr_e.adapter.params])
-    p_s = torch.cat([p.detach().flatten() for p in jr_s.adapter.params])
-    assert (p_e - p_s).norm() / p_e.norm() < 1e-4
-    assert abs(jr_e.last_loss - jr_s.last_loss) < 1e-4
+        p_e = torch.cat([p.detach().flatten() for p in jr_e.adapter.params])
+        p_s = torch.cat([p.detach().flatten() for p in jr_s.adapter.params])
+        assert (p_e - p_s).norm() / p_e.norm() < 1e-4
+        assert abs(jr_e.last_loss - jr_s.last_loss) < 1e-4
 
     # Persistent overflow guard at loss_scale=1.0 raises instead of looping forever
     jr_ov = JobRun(copy.deepcopy(spec))
