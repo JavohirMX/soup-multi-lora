@@ -43,48 +43,49 @@ def _geo2(steady_r: float, tiny_r: float) -> float:
 
 
 def chart_1_trajectory_and_ceiling():
-    """Fig 1: Version score/p95 trajectory + service-v10 proximity to 0 ms arrival-schedule ceiling."""
+    """Fig 1: Version score/p95 trajectory + service-v12 proximity to 0 ms arrival-schedule ceiling."""
     v5 = json.load(open(os.path.join(ROOT, "local/stand-v5/score.json")))
     p5 = json.load(open(os.path.join(ROOT, "local/probes-5/stand-out/drive/score.json")))
     v10_dev = json.load(open(os.path.join(ROOT, "local/dev-v10/stand-out/drive/score.json")))
     v12 = json.load(open(os.path.join(ROOT, "local/dev-v12/stand-out/drive/score.json")))
     v8 = json.load(open(os.path.join(ROOT, "local/service-v8/stand-out/drive/score.json")))
     s10 = json.load(open(os.path.join(ROOT, "local/service-v10/stand-out/drive/score.json")))
+    s12 = json.load(open(os.path.join(ROOT, "local/service-v12/stand-out/drive/score.json")))
     v6_log = open(os.path.join(ROOT, "local/service-v6/soup-multi-lora-service.log")).read()
     m6 = re.search(r"'score': ([\d.]+).*?'tiebreak_fast_p95': ([\d.]+)", v6_log)
     v6_score, v6_p95 = float(m6.group(1)), float(m6.group(2))
 
-    drive10 = json.load(open(os.path.join(ROOT, "local/service-v10/stand-out/drive/drive.json")))
+    drive12 = json.load(open(os.path.join(ROOT, "local/service-v12/stand-out/drive/drive.json")))
     ceil_ratios = {}
-    for name, sc in drive10["scenarios"].items():
+    for name, sc in drive12["scenarios"].items():
         rm = sc["reference_metrics"]
         m = sc["metrics"]
         max_arr = max(j["arrival_s"] for j in sc["jobs"].values())
         ceil_ratios[name] = (m["n_jobs"] / (max_arr * 2 / 3600.0)) / rm["in_sla_per_gpu_hour"]
     geo_ceil = math.exp(sum(math.log(v) for v in ceil_ratios.values()) / 4)
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.6, 5.1), dpi=220)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.1), dpi=220)
     fig.patch.set_facecolor("white")
 
     # Panel A: Trajectory
-    labels = ["Soup\nRef", "Pass\nGate", "v5\nstatic", "probes-5\nfill 2048", "v6\npull+steal", "dev-v10\ngated", "dev-v12\nTriton", "v8\n+tile 512", "v10\n+split+VCE"]
-    scores = [1.0, 1.2, v5["score"], p5["score"], v6_score, v10_dev["score"], v12["score"], v8["score"], s10["score"]]
-    p95s = [None, None, v5["tiebreak_fast_p95"], p5["tiebreak_fast_p95"], v6_p95, v10_dev["tiebreak_fast_p95"], v12["tiebreak_fast_p95"], v8["tiebreak_fast_p95"], s10["tiebreak_fast_p95"]]
-    colors = [LIGHT, "#CBD5E1", "#64748B", AMBER, BLUE, "#60A5FA", "#38BDF8", "#0284C7", TEAL]
+    labels = ["Soup\nRef", "Pass\nGate", "v5\nstatic", "probes-5\nfill 2048", "v6\npull+steal", "dev-v10\ngated", "dev-v12\nTriton", "v8\ntile 512", "v10\nsplit+VCE", "v12\nfinal"]
+    scores = [1.0, 1.2, v5["score"], p5["score"], v6_score, v10_dev["score"], v12["score"], v8["score"], s10["score"], s12["score"]]
+    p95s = [None, None, v5["tiebreak_fast_p95"], p5["tiebreak_fast_p95"], v6_p95, v10_dev["tiebreak_fast_p95"], v12["tiebreak_fast_p95"], v8["tiebreak_fast_p95"], s10["tiebreak_fast_p95"], s12["tiebreak_fast_p95"]]
+    colors = [LIGHT, "#CBD5E1", "#64748B", AMBER, BLUE, "#60A5FA", "#38BDF8", "#0284C7", "#0EA5E9", TEAL]
 
     x = np.arange(len(labels))
-    bars = ax1.bar(x, scores, width=0.56, color=colors, edgecolor="none", zorder=3)
+    bars = ax1.bar(x, scores, width=0.54, color=colors, edgecolor="none", zorder=3)
     ax1.axhline(geo_ceil, color=RED, linestyle="--", linewidth=1.3, zorder=4)
     ax1.text(0.05, geo_ceil + 0.048, f"0 ms GPU Arrival-Schedule Ceiling = {geo_ceil:.3f}", color=RED, fontsize=8.3, fontweight="bold")
     for idx, (bar, sc_val) in enumerate(zip(bars, scores)):
         fw = "bold" if idx == len(bars) - 1 else "normal"
         col = TEAL if idx == len(bars) - 1 else SLATE
         y_t = min(sc_val + 0.025, geo_ceil - 0.13) if sc_val > geo_ceil - 0.12 else sc_val + 0.025
-        ax1.text(bar.get_x() + bar.get_width() / 2, y_t, f"{sc_val:.3f}", ha="center", va="bottom", fontsize=7.6, fontweight=fw, color=col,
-                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.82, pad=0.5), zorder=5)
+        ax1.text(bar.get_x() + bar.get_width() / 2, y_t, f"{sc_val:.3f}", ha="center", va="bottom", fontsize=7.3, fontweight=fw, color=col,
+                 bbox=dict(facecolor="white", edgecolor="none", alpha=0.82, pad=0.45), zorder=5)
 
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels, fontsize=7.5)
+    ax1.set_xticklabels(labels, fontsize=7.2)
     ax1.set_ylim(0, 2.38)
     ax1.set_ylabel("Open-Seed Competition Score (higher is better)", fontsize=9, color=SLATE)
     ax1.set_title("A. Progression Toward Arrival-Schedule Ceiling", fontsize=10.5, fontweight="bold", color=SLATE, loc="left", pad=10)
@@ -96,30 +97,30 @@ def chart_1_trajectory_and_ceiling():
     ax1b.spines["right"].set_color("#CBD5E1")
     vx = [i for i, p in enumerate(p95s) if p is not None]
     vp = [p for p in p95s if p is not None]
-    ax1b.plot(vx, vp, color=PURPLE, marker="o", markersize=5.5, linewidth=1.9, label="Mean Fast p95 slowdown", zorder=5)
+    ax1b.plot(vx, vp, color=PURPLE, marker="o", markersize=5.3, linewidth=1.9, label="Mean Fast p95 slowdown", zorder=5)
     for xi, pi in zip(vx, vp):
-        off = -0.17 if pi > 1.5 else 0.11
-        ax1b.text(xi, pi + off, f"{pi:.3f}", ha="center", fontsize=7.4, color=PURPLE,
+        off = -0.17 if pi > 1.5 else (0.14 if xi == vx[-2] else 0.11)
+        ax1b.text(xi, pi + off, f"{pi:.3f}", ha="center", fontsize=7.2, color=PURPLE,
                   fontweight="bold" if xi == vx[-1] else "normal",
-                  bbox=dict(facecolor="white", edgecolor="none", alpha=0.88, pad=1.0), zorder=6)
+                  bbox=dict(facecolor="white", edgecolor="none", alpha=0.88, pad=0.9), zorder=6)
     ax1b.set_ylim(0, 2.38)
     ax1b.set_ylabel("Mean Fast p95 Slowdown (lower is better)", fontsize=8.8, color=PURPLE)
     ax1b.tick_params(axis="y", colors=PURPLE, labelsize=8)
 
-    # Panel B: Scenario arrival ceiling % & v10 vs v5
+    # Panel B: Scenario arrival ceiling % & v12 vs v5
     scs = ["steady", "burst", "hetero", "tiny"]
     sc_names = ["Steady\n(40 jobs)", "Burst\n(56 jobs)", "Hetero\n(30 jobs)", "Tiny\n(60 jobs)"]
     y = np.arange(len(scs))
     pct_v5 = [100.0 * v5["ratios"][s] / ceil_ratios[s] for s in scs]
-    pct_v10 = [100.0 * s10["ratios"][s] / ceil_ratios[s] for s in scs]
+    pct_v12 = [100.0 * s12["ratios"][s] / ceil_ratios[s] for s in scs]
 
     ax2.barh(y + 0.17, pct_v5, height=0.32, color="#94A3B8", label="service-v5 (1.821)", zorder=3)
-    ax2.barh(y - 0.17, pct_v10, height=0.32, color=TEAL, label=f"service-v10 ({s10['score']:.3f})", zorder=3)
+    ax2.barh(y - 0.17, pct_v12, height=0.32, color=TEAL, label=f"service-v12 ({s12['score']:.3f})", zorder=3)
     ax2.axvline(100.0, color=RED, linestyle="--", linewidth=1.2, zorder=4)
     ax2.text(100.5, -0.58, "100% = 0 ms arrival floor", color=RED, fontsize=8.0, fontweight="bold")
-    for yi, p5v, p10v, s in zip(y, pct_v5, pct_v10, scs):
+    for yi, p5v, p12v, s in zip(y, pct_v5, pct_v12, scs):
         ax2.text(p5v + 0.6, yi + 0.17, f"{p5v:.1f}% ({v5['ratios'][s]:.2f}×)", va="center", fontsize=7.8, color=MUTED)
-        ax2.text(p10v + 0.6, yi - 0.17, f"{p10v:.1f}% ({s10['ratios'][s]:.3f}×)", va="center", fontsize=8, fontweight="bold", color=TEAL)
+        ax2.text(p12v + 0.6, yi - 0.17, f"{p12v:.1f}% ({s12['ratios'][s]:.3f}×)", va="center", fontsize=8, fontweight="bold", color=TEAL)
 
     ax2.set_yticks(y)
     ax2.set_yticklabels(sc_names, fontsize=8.5)
@@ -169,7 +170,7 @@ def chart_2_pareto_frontier():
 
     ax.scatter(fx, fy, color=RED, marker="X", s=85, label="Co-scheduling fast + batch (rejected: p95 blows up)", zorder=4)
     offsets = {"fill=1024": (0.04, 0.005), "fill=2048": (-0.23, -0.015), "fill=4096": (-0.22, -0.015),
-               "gap=512": (0.04, -0.007), "gap=1024": (-0.04, -0.014), "fast_fill_to=384": (0.19, -0.013)}
+               "gap=512": (0.04, -0.007), "gap=1024": (-0.04, -0.014), "fast_fill_to=384": (0.20, -0.014)}
     for xi, yi, li in zip(fx, fy, fl):
         dx, dy = offsets.get(li, (0.03, 0.0))
         if li == "fast_fill_to=384":
@@ -180,9 +181,9 @@ def chart_2_pareto_frontier():
 
     # Pure fast evolution (architecture + kernel optimization)
     d8_p95_st = 0.5 * (d8["scenarios"]["steady"]["metrics"]["fast_slowdown_p95"] + d8["scenarios"]["tiny"]["metrics"]["fast_slowdown_p95"])
-    s10 = json.load(open(os.path.join(ROOT, "local/service-v10/stand-out/drive/score.json")))
-    d10 = json.load(open(os.path.join(ROOT, "local/service-v10/stand-out/drive/drive.json")))
-    d10_p95_st = 0.5 * (d10["scenarios"]["steady"]["metrics"]["fast_slowdown_p95"] + d10["scenarios"]["tiny"]["metrics"]["fast_slowdown_p95"])
+    s12 = json.load(open(os.path.join(ROOT, "local/service-v12/stand-out/drive/score.json")))
+    d12 = json.load(open(os.path.join(ROOT, "local/service-v12/stand-out/drive/drive.json")))
+    d12_p95_st = 0.5 * (d12["scenarios"]["steady"]["metrics"]["fast_slowdown_p95"] + d12["scenarios"]["tiny"]["metrics"]["fast_slowdown_p95"])
     v10_best = [r for r in v10_runs if r["name"] == "cfg-a-4096"][0]
     v12_best = [r for r in v12_runs if r["name"] == "cfg-edf-4096"][0]
 
@@ -191,26 +192,26 @@ def chart_2_pareto_frontier():
         (0.5 * (v10_best["steady"]["p95"] + v10_best["tiny"]["p95"]), _geo2(v10_best["steady"]["ratio"], v10_best["tiny"]["ratio"]), "dev-v10 (pull+steal+gated bmm)"),
         (0.5 * (v12_best["steady"]["p95"] + v12_best["tiny"]["p95"]), _geo2(v12_best["steady"]["ratio"], v12_best["tiny"]["ratio"]), "dev-v12 (Triton CE, EDF)"),
         (d8_p95_st, _geo2(v8["ratios"]["steady"], v8["ratios"]["tiny"]), "service-v8 (Triton CE + tile=512)"),
-        (d10_p95_st, _geo2(s10["ratios"]["steady"], s10["ratios"]["tiny"]), "service-v10 (VocabCE+SGMV+Split)"),
+        (d12_p95_st, _geo2(s12["ratios"]["steady"], s12["ratios"]["tiny"]), "service-v12 (VocabCE+SGMV+Split)"),
     ]
     ax.scatter([p[0] for p in arch_pts[:-1]], [p[1] for p in arch_pts[:-1]], color=BLUE, s=75, zorder=5, label="Pure fast + kernel/scheduler upgrades")
-    ax.scatter([arch_pts[-1][0]], [arch_pts[-1][1]], color=TEAL, marker="*", s=240, zorder=6, label="Final submission (service-v10)")
+    ax.scatter([arch_pts[-1][0]], [arch_pts[-1][1]], color=TEAL, marker="*", s=240, zorder=6, label="Final submission (service-v12)")
 
     # Connect evolution arrow
-    ax.annotate("", xy=(d10_p95_st, arch_pts[-1][1]), xytext=(arch_pts[0][0], arch_pts[0][1]),
+    ax.annotate("", xy=(d12_p95_st, arch_pts[-1][1]), xytext=(arch_pts[0][0], arch_pts[0][1]),
                 arrowprops=dict(arrowstyle="->", color=TEAL, lw=1.6, ls="--", shrinkA=6, shrinkB=10), zorder=3)
 
     ann_pos = {
         "v5 base (fill=0)": (0.76, 1.760, "left"),
-        "dev-v10 (pull+steal+gated bmm)": (0.72, 1.845, "left"),
-        "dev-v12 (Triton CE, EDF)": (0.72, 1.825, "left"),
-        "service-v8 (Triton CE + tile=512)": (0.80, 1.880, "left"),
-        "service-v10 (VocabCE+SGMV+Split)": (0.70, 1.901, "left"),
+        "dev-v10 (pull+steal+gated bmm)": (0.71, 1.825, "left"),
+        "dev-v12 (Triton CE, EDF)": (0.71, 1.805, "left"),
+        "service-v8 (Triton CE + tile=512)": (0.76, 1.883, "left"),
+        "service-v12 (VocabCE+SGMV+Split)": (0.70, 1.903, "left"),
     }
     for xi, yi, li in arch_pts:
         tx, ty, ha = ann_pos[li]
-        col = TEAL if "v10 (VocabCE" in li else SLATE
-        fw = "bold" if "v10 (VocabCE" in li else "normal"
+        col = TEAL if "v12 (VocabCE" in li else SLATE
+        fw = "bold" if "v12 (VocabCE" in li else "normal"
         ax.annotate(f"{li} ({yi:.3f}×, p95={xi:.2f})", xy=(xi, yi), xytext=(tx, ty),
                     ha=ha, fontsize=7.9, color=col, fontweight=fw,
                     arrowprops=dict(arrowstyle="->", color=col, lw=0.85, shrinkB=4))
@@ -232,19 +233,19 @@ def chart_2_pareto_frontier():
     plt.close(fig)
 
 
-def chart_3_v8_timeline():
-    """Fig 3: Live 186-job arrival->finish waterfall across all 4 scenarios in service-v10."""
-    d10 = json.load(open(os.path.join(ROOT, "local/service-v10/stand-out/drive/drive.json")))
+def chart_3_v12_timeline():
+    """Fig 3: Live 186-job arrival->finish waterfall across all 4 scenarios in service-v12."""
+    d12 = json.load(open(os.path.join(ROOT, "local/service-v12/stand-out/drive/drive.json")))
     fig, axes = plt.subplots(2, 2, figsize=(12.2, 6.8), dpi=220)
     fig.patch.set_facecolor("white")
 
-    order = [("steady", "Steady (40 jobs: 1.659×)"),
-             ("burst", "Burst (56 jobs: 3.167×, 99.3% of ceiling)"),
-             ("hetero", "Hetero (30 jobs: 1.242×, 98.7% of ceiling)"),
-             ("tiny", "Tiny (60 jobs: 2.120×, bs=1..2)")]
+    order = [("steady", "Steady (40 jobs: 1.661×)"),
+             ("burst", "Burst (56 jobs: 3.168×, 99.3% of ceiling)"),
+             ("hetero", "Hetero (30 jobs: 1.243×, 98.8% of ceiling)"),
+             ("tiny", "Tiny (60 jobs: 2.134×, bs=1..2)")]
 
     for ax, (sc_key, title) in zip(axes.flat, order):
-        sc = d10["scenarios"][sc_key]
+        sc = d12["scenarios"][sc_key]
         jobs = sorted(sc["jobs"].values(), key=lambda j: (j["arrival_s"], j["finish_s"]))
         max_arr = max(j["arrival_s"] for j in jobs)
         makespan = sc["metrics"]["makespan_s"]
@@ -270,24 +271,24 @@ def chart_3_v8_timeline():
     # Shared legend at top
     from matplotlib.lines import Line2D
     handles = [
-        Line2D([0], [0], color=BLUE, lw=2.2, label="Fast tier (preempt + elastic split, 0.547 mean p95)"),
+        Line2D([0], [0], color=BLUE, lw=2.2, label="Fast tier (preempt + elastic split, 0.508 mean p95)"),
         Line2D([0], [0], color="#94A3B8", lw=2.0, label="Batch tier (LRSF > 120 s slack, EDF ≤ 120 s)"),
         Line2D([0], [0], color=AMBER, lw=1.3, ls="--", label="Last job arrival (max_arr)"),
         Line2D([0], [0], color=TEAL, lw=1.3, ls="-", label="Scenario completion (makespan)"),
     ]
     fig.legend(handles=handles, loc="upper center", ncol=4, frameon=False, fontsize=8.5, bbox_to_anchor=(0.5, 0.96))
-    fig.suptitle("service-v10 Live Execution Timeline Across All 186 Jobs (2× Tesla T4)", fontsize=12.5, fontweight="bold", color=SLATE, y=1.01)
+    fig.suptitle("service-v12 Live Execution Timeline Across All 186 Jobs (2× Tesla T4)", fontsize=12.5, fontweight="bold", color=SLATE, y=1.01)
     plt.tight_layout(rect=[0, 0, 1, 0.93])
-    fig.savefig(os.path.join(OUT_DIR, "03_v8_timeline_waterfall.png"), dpi=220, bbox_inches="tight")
+    fig.savefig(os.path.join(OUT_DIR, "03_v12_timeline_waterfall.png"), dpi=220, bbox_inches="tight")
     plt.close(fig)
 
 
 def chart_4_kernels_and_quality():
-    """Fig 4: T4 kernel/split speedup measurements (v11-v16) + 186-adapter quality loss deltas (v10)."""
+    """Fig 4: T4 kernel/split speedup measurements (v11-v16) + 186-adapter quality loss deltas (v12)."""
     b11 = json.load(open(os.path.join(ROOT, "local/dev-v11/bench.json")))
     b14 = json.load(open(os.path.join(ROOT, "local/dev-v14/bench.json")))
     b16 = json.load(open(os.path.join(ROOT, "local/dev-v16/bench.json")))
-    q10 = json.load(open(os.path.join(ROOT, "local/service-v10/stand-out/drive/quality.json")))
+    q12 = json.load(open(os.path.join(ROOT, "local/service-v12/stand-out/drive/quality.json")))
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.0, 4.9), dpi=220)
     fig.patch.set_facecolor("white")
@@ -333,17 +334,17 @@ def chart_4_kernels_and_quality():
     ax1.set_title("A. Turing Kernel & 2-GPU Split Benchmarks (v14–v16)", fontsize=10.3, fontweight="bold", color=SLATE, loc="left", pad=10)
     _style_ax(ax1)
 
-    # Panel B: 186-adapter quality validation loss delta distribution (service-v10)
+    # Panel B: 186-adapter quality validation loss delta distribution (service-v12)
     scs = ["steady", "burst", "hetero", "tiny"]
     rng = np.random.default_rng(7)
     for idx, sc in enumerate(scs):
         if sc == "burst":
-            ds = [v["delta"] for k, v in q10["per_job"].items() if k.startswith(("bu", "bf"))]
+            ds = [v["delta"] for k, v in q12["per_job"].items() if k.startswith(("bu", "bf"))]
         else:
-            ds = [v["delta"] for k, v in q10["per_job"].items() if k.startswith(sc[:2])]
+            ds = [v["delta"] for k, v in q12["per_job"].items() if k.startswith(sc[:2])]
         jitter = rng.uniform(-0.16, 0.16, size=len(ds))
         ax2.scatter(np.full(len(ds), idx) + jitter, ds, color=BLUE, alpha=0.58, s=18, zorder=3)
-        mean_d = q10["by_scenario"][sc]["mean_delta"]
+        mean_d = q12["by_scenario"][sc]["mean_delta"]
         ax2.plot([idx - 0.25, idx + 0.25], [mean_d, mean_d], color=SLATE, linewidth=2.2, zorder=4)
         ax2.text(idx, -0.049, f"μ={mean_d:+.4f}", ha="center", fontsize=7.8, fontweight="bold", color=SLATE)
 
@@ -354,11 +355,11 @@ def chart_4_kernels_and_quality():
     ax2.set_xticklabels(["Steady\n(n=40)", "Burst\n(n=56)", "Hetero\n(n=30)", "Tiny\n(n=60)"], fontsize=8.5)
     ax2.set_ylim(-0.056, 0.114)
     ax2.set_ylabel("Validation Loss Δ vs PEFT Reference (loss − ref)", fontsize=9, color=SLATE)
-    ax2.set_title("B. service-v10 Quality Parity Across All 186 Adapters", fontsize=10.3, fontweight="bold", color=SLATE, loc="left", pad=10)
+    ax2.set_title("B. service-v12 Quality Parity Across All 186 Adapters", fontsize=10.3, fontweight="bold", color=SLATE, loc="left", pad=10)
     ax2.legend(loc="upper left", frameon=True, facecolor="white", edgecolor=GRID, fontsize=8)
     _style_ax(ax2)
 
-    fig.suptitle("Turing (T4) Kernel Microbenchmarks & 186-Adapter Quality Verification (max Δ ≤ 0.045)", fontsize=12.2, fontweight="bold", color=SLATE, y=1.02)
+    fig.suptitle("Turing (T4) Kernel Microbenchmarks & 186-Adapter Quality Verification (max Δ ≤ 0.044)", fontsize=12.2, fontweight="bold", color=SLATE, y=1.02)
     plt.tight_layout()
     fig.savefig(os.path.join(OUT_DIR, "04_t4_kernels_and_quality.png"), dpi=220, bbox_inches="tight")
     plt.close(fig)
@@ -381,7 +382,7 @@ def chart_0_thumbnail():
     # Badge
     ax.add_patch(FancyBboxPatch((0.045, 0.81), 0.56, 0.095, boxstyle="round,pad=0.008,rounding_size=0.025",
                                 facecolor="#1E293B", edgecolor="#334155", linewidth=0.9))
-    ax.text(0.325, 0.858, "2x TESLA T4  ·  QWEN3-0.6B  ·  SERVICE-V10",
+    ax.text(0.325, 0.858, "2x TESLA T4  ·  QWEN3-0.6B  ·  SERVICE-V12",
             ha="center", va="center", fontsize=7.5, fontweight="bold", color="#2DD4BF")
 
     # Title & subtitle
@@ -392,9 +393,9 @@ def chart_0_thumbnail():
 
     # Three KPI cards on bottom-left
     kpis = [
-        (0.045, "1.929", "Open-Seed Score", "#2DD4BF"),
-        (0.242, "96.0%", "0 ms Arrival Ceiling", "#60A5FA"),
-        (0.439, "0.547", "Fast p95 Slowdown", "#C084FC"),
+        (0.045, "1.933", "Open-Seed Score", "#2DD4BF"),
+        (0.242, "96.2%", "0 ms Arrival Ceiling", "#60A5FA"),
+        (0.439, "0.508", "Fast p95 Slowdown", "#C084FC"),
     ]
     for kx, val, lbl, col in kpis:
         ax.add_patch(FancyBboxPatch((kx, 0.175), 0.175, 0.31, boxstyle="round,pad=0.008,rounding_size=0.025",
@@ -407,7 +408,7 @@ def chart_0_thumbnail():
                                 facecolor="#1E293B", edgecolor="#334155", linewidth=0.9))
     ax.text(0.801, 0.492, "Score vs Ceiling (2.01)", ha="center", va="center", fontsize=7.0, fontweight="bold", color="#E2E8F0")
 
-    mini_vals = [("Ref", 1.000, "#64748B"), ("Gate", 1.200, "#94A3B8"), ("v5", 1.821, BLUE), ("v10", 1.929, "#2DD4BF")]
+    mini_vals = [("Ref", 1.000, "#64748B"), ("Gate", 1.200, "#94A3B8"), ("v5", 1.821, BLUE), ("v12", 1.933, "#2DD4BF")]
     base_y, max_h = 0.225, 0.215
     ceil_y = base_y + max_h * (2.009 / 2.25)
     ax.plot([0.668, 0.935], [ceil_y, ceil_y], linestyle="--", linewidth=0.9, color="#F87171", zorder=3)
@@ -419,11 +420,11 @@ def chart_0_thumbnail():
         ax.text(bx + 0.021, base_y - 0.024, name, ha="center", va="center", fontsize=6.2, color="#94A3B8")
         ax.text(bx + 0.021, base_y + bh * 0.55 if val > 1.7 else base_y + bh + 0.017,
                 f"{val:.2f}", ha="center", va="center", fontsize=5.8,
-                fontweight="bold" if name == "v10" else "normal",
-                color=SLATE if name == "v10" else ("white" if val > 1.7 else "#CBD5E1"), zorder=4)
+                fontweight="bold" if name == "v12" else "normal",
+                color=SLATE if name == "v12" else ("white" if val > 1.7 else "#CBD5E1"), zorder=4)
 
     # Bottom footer
-    ax.text(0.045, 0.072, "186/186 SLA  ·  0 Quality/Ovf/OOM  ·  589.5s / 603.2s GPU  ·  181 Splits · 59 Steals",
+    ax.text(0.045, 0.072, "186/186 SLA  ·  0 Quality/Ovf/OOM  ·  597.4s / 557.3s GPU  ·  191 Splits · 53 Steals",
             ha="left", va="center", fontsize=7.1, color="#94A3B8")
 
     out_path = os.path.join(OUT_DIR, "00_thumbnail_560x280.png")
@@ -461,7 +462,7 @@ def chart_5_architecture_diagram():
     ax.set_ylim(0, 1)
     ax.axis("off")
 
-    ax.text(0.50, 0.975, "Dual-GPU Packed Multi-LoRA Architecture & Elastic Split Pipeline (service-v10)",
+    ax.text(0.50, 0.975, "Dual-GPU Packed Multi-LoRA Architecture & Elastic Split Pipeline (service-v12)",
             ha="center", va="top", fontsize=12.8, fontweight="bold", color=SLATE)
     ax.text(0.50, 0.932, "Pull-queue dispatch, preemptive stealing, 2-GPU elastic step-splitting, TritonSGMV, and VocabChunkedCE",
             ha="center", va="top", fontsize=8.8, color=MUTED)
@@ -480,14 +481,14 @@ def chart_5_architecture_diagram():
                    fc="#F0FDFA", ec=TEAL, title_col=TEAL, lw=1.5)
 
     # Column 3: Workers + Packed Engine
-    _draw_arch_box(ax, 0.47, 0.55, 0.315, 0.32, "Worker 0 · cuda:0 (589.5s busy, 2.72k steps)",
+    _draw_arch_box(ax, 0.47, 0.55, 0.315, 0.32, "Worker 0 · cuda:0 (597.4s busy, 2.88k steps)",
                    "Frozen fp16 Qwen3-0.6B (1× per GPU) + Contiguous [28,…] fp32 LoRA\n"
                    "• Base Fusion: qkv_proj & gate_up_proj + compiled RMS / RoPE / SiLU\n"
                    "• Hybrid LoRA: TritonSGMV (r≤32) | _TileGroup (512) | Fused N≤3\n"
                    "• VocabChunkedCE (V=8192, −0.51 GB VRAM, 0.0 parity) + torch RNG\n"
                    "• Per-adapter AdamW + GradScaler (scale=4096, 0 overflows)",
                    fc="#FFFFFF", ec=SLATE, title_col=SLATE, lw=1.6)
-    _draw_arch_box(ax, 0.47, 0.14, 0.315, 0.32, "Worker 1 · cuda:1 (603.2s busy, 3.02k steps)",
+    _draw_arch_box(ax, 0.47, 0.14, 0.315, 0.32, "Worker 1 · cuda:1 (557.3s busy, 2.85k steps)",
                    "Frozen fp16 Qwen3-0.6B (1× per GPU) + Contiguous [28,…] fp32 LoRA\n"
                    "• Base Fusion: qkv_proj & gate_up_proj + compiled RMS / RoPE / SiLU\n"
                    "• Hybrid LoRA: TritonSGMV (r≤32) | _TileGroup (512) | Fused N≤3\n"
@@ -506,7 +507,7 @@ def chart_5_architecture_diagram():
     _draw_arch_arrow(ax, (0.41, 0.43), (0.47, 0.68), "Fast / Pull", col=TEAL, l_off=(-0.015, 0.045))
     _draw_arch_arrow(ax, (0.41, 0.30), (0.47, 0.27), "Fast / Pull", col=TEAL, l_off=(-0.004, -0.038))
     _draw_arch_arrow(ax, (0.6275, 0.55), (0.6275, 0.46),
-                     "59 Steals + 181 Elastic Split Steps (≥1536 tok → 2 GPUs)",
+                     "53 Steals + 191 Elastic Split Steps (≥1536 tok → 2 GPUs)",
                      col=AMBER, ls="--", lw=1.8, l_off=(0.0, 0.0), arrowstyle="<|-|>")
     _draw_arch_arrow(ax, (0.785, 0.69), (0.845, 0.57), "Write .tar", col=PURPLE, l_off=(0.002, 0.042))
     _draw_arch_arrow(ax, (0.785, 0.29), (0.845, 0.46), "Write .tar", col=PURPLE, l_off=(0.002, -0.042))
@@ -530,7 +531,7 @@ def main():
     chart_0_thumbnail()
     chart_1_trajectory_and_ceiling()
     chart_2_pareto_frontier()
-    chart_3_v8_timeline()
+    chart_3_v12_timeline()
     chart_4_kernels_and_quality()
     chart_5_architecture_diagram()
     for fn in sorted(os.listdir(OUT_DIR)):

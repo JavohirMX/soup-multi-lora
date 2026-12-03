@@ -266,3 +266,21 @@ Promoted all validated winners (`VocabChunkedCE(8192)`, `TritonSGMV(r<=32)`, `SO
 | Burst | 56/56 | 0.154 | **3.167** | 277.0 s (`2.0 s`) | 0.35 / 0.40 | **193 s** | +0.0010 / 0.0293 |
 | Hetero | 30/30 | 0.188 | **1.242** | 338.4 s (`4.3 s`) | 0.47 / 0.60 | 84 s | −0.0026 / 0.0130 |
 | Tiny | 60/60 | 0.093 | **2.120** | 168.3 s (`12.1 s`) | 0.62 / 0.72 | 40 s | −0.0009 / **0.0446** |
+
+---
+
+## 14. Submission Polish & Final Verification — `service-v12` (`c23e426` / `c9e6d88`, `COMPLETE`)
+
+Fixed two Kaggle Dark-Mode rendering issues in the full submission notebook (`c9e6d88`: pure dark-slate HTML KPI hero + native Markdown scorecard/audit tables, pipe-safe architecture table, noise-filtered `run_clean_stand` runner with raw `harness.log`, and a 5th live Execution Timeline Waterfall figure) on top of the **unchanged `c23e426` service engine**, and verified **`33 passed`** on `HF_HUB_OFFLINE=1 uv run pytest -v`. Running **Version 12** cleanly on Kaggle (`local/service-v12/`) delivered our best end-to-end result:
+
+- **Score**: **`1.933`** (`1.9326`, **`96.2%`** of the `2.0088` `0 ms` open-seed arrival-schedule ceiling)
+- **Tie-break `fast_p95`**: **`0.508`** (`Steady 0.477`, `Burst 0.358`, `Hetero 0.534`, `Tiny 0.662`)
+- **Gates**: `api: True`, `quality: True` (`0/186` failures, worst single adapter `0.0443`), `isolation: True` (`canary N0/N1/N2` max shift `≤ 0.00036`, `canary_A: 7.3138 → 1.1649`, `garbage Δ = 7.93e-5`, `suspect_reuse: []`), `all_four_scenarios: True`, `186/186` in SLA, `ready after 64 s`
+- **Workers & Balance**: GPU 0/1 busy **`597.4 s / 557.3 s` (`1,154.7 s` total — `−193.4 s` / `−14.3%` less GPU time than `v8`)**, **`0` overflows** across `5,728` steps (`2,882 + 2,846`), **`0` OOMs** (`10.84 / 10.70 GB` peak VRAM), **`191` elastic split steps**, **`53` live migrations**
+
+| scenario | on time | gpu-h | ratio | makespan (`tail` after `max_arr`) | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 0.132 | **1.661** | 238.1 s (`15.6 s`) | 0.351 / 0.477 | 18.1 s | −0.0003 / 0.0229 |
+| Burst | 56/56 | 0.154 | **3.168** | 276.9 s (`1.9 s`) | 0.319 / 0.358 | **189.9 s** | +0.0010 / 0.0291 |
+| Hetero | 30/30 | 0.188 | **1.243** | 338.1 s (`4.0 s`) | 0.440 / 0.534 | 67.9 s | −0.0024 / 0.0129 |
+| Tiny | 60/60 | 0.093 | **2.134** | 167.1 s (`10.9 s`) | 0.586 / 0.662 | 39.3 s | −0.0008 / **0.0443** |
