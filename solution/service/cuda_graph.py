@@ -73,14 +73,13 @@ class _StaticAdapterProxy:
 
 
 class StaticGraphRunner:
-    """Captures and replays N=1 (B in {1,2}, L in {128,256}) fwd+bwd graphs in a single shared pool."""
+    """Captures and replays N=1 B=1 (L in {128,256}) fwd+bwd graphs with static leaf buffers."""
 
     def __init__(self, base: Base, ce_chunk: int = 1024, r_max: int = 16):
         self.base = base
         self.ce_chunk = ce_chunk
         self.r_max = r_max
         self.enabled = base.device.type == "cuda" and base.dtype == torch.float16
-        self.pool = torch.cuda.graph_pool_handle() if self.enabled else None
         self.proxy = _StaticAdapterProxy(r_max, base) if self.enabled else None
         self.buckets: dict[tuple[int, int], dict] = {}
         self.failed_buckets: set[tuple[int, int]] = set()
@@ -92,7 +91,7 @@ class StaticGraphRunner:
         if s["r"] > self.r_max or set(s["targets"]) != set(TARGETS):
             return None
         B = len(rows)
-        if B not in (1, 2):
+        if B != 1:
             return None
         L_max = max(len(r[1]) for r in rows)
         if L_max > 256:
@@ -163,6 +162,7 @@ class StaticGraphRunner:
         pred_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
         tgt_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
         wts_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
+        losses_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
         use_triton_ce = _HAS_TRITON and os.environ.get("SOUP_TRITON_CE", "1") != "0"
 
         def fwd_bwd():
@@ -171,8 +171,8 @@ class StaticGraphRunner:
                 losses = TritonChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
             else:
                 losses = ChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
+            losses_buf.copy_(losses.detach())
             (losses * wts_buf).sum().backward()
-            return losses
 
         try:
             s = torch.cuda.Stream(device=dev)
@@ -180,13 +180,13 @@ class StaticGraphRunner:
             with torch.cuda.stream(s):
                 for _ in range(3):
                     self.proxy.zero_grads()
-                    _ = fwd_bwd()
+                    fwd_bwd()
             torch.cuda.current_stream(dev).wait_stream(s)
             torch.cuda.synchronize(dev)
 
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, pool=self.pool, stream=s):
-                losses_out = fwd_bwd()
+            with torch.cuda.graph(g, stream=s):
+                fwd_bwd()
             torch.cuda.synchronize(dev)
 
             entry = {
@@ -195,7 +195,7 @@ class StaticGraphRunner:
                 "pred": pred_buf,
                 "tgt": tgt_buf,
                 "wts": wts_buf,
-                "losses": losses_out,
+                "losses": losses_buf,
                 "B": B,
                 "L_cap": L_cap,
             }
@@ -208,7 +208,7 @@ class StaticGraphRunner:
     def warmup_common(self):
         if not self.enabled:
             return
-        for key in ((1, 128), (1, 256), (2, 128), (2, 256)):
+        for key in ((1, 128), (1, 256)):
             self._get_or_capture(*key)
 
     def run_step(self, job, rows, weight: float) -> float | None:

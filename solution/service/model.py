@@ -295,7 +295,7 @@ class Batch:
             self.target_segs[name] = act
             if len(act) >= LORA_BMM_MIN and (sum(e - s for s, e, _ in act) / len(act)) <= LORA_BMM_MAX_AVG:
                 key = tuple(id(a) for _, _, a in act)
-                if use_sgmv:
+                if use_sgmv and max(a.r for _, _, a in act) <= 32:
                     sgrp = sgmv_cache.get(key)
                     if sgrp is None:
                         sgrp = _SGMVGroup(act, t, dev)

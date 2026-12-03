@@ -90,10 +90,10 @@ def _probe_varlen_attn(base: Base, out: dict, synth_job):
             try:
                 eng = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
                 jobs = [
-                    synth_job("h0", 64, 4, 128, 1024, r=32, targets=list(TARGETS), seed=20),
-                    synth_job("h1", 64, 8, 64, 256, r=16, targets=["q_proj", "v_proj"], seed=21),
-                    synth_job("h2", 64, 4, 256, 512, r=64, targets=["q_proj", "k_proj", "v_proj", "o_proj"], seed=22),
-                    synth_job("h3", 64, 16, 64, 128, r=8, targets=list(TARGETS), seed=23),
+                    synth_job("h0", 128, 4, 128, 1024, r=32, targets=list(TARGETS), seed=20),
+                    synth_job("h1", 128, 8, 64, 256, r=16, targets=["q_proj", "v_proj"], seed=21),
+                    synth_job("h2", 128, 4, 256, 512, r=64, targets=["q_proj", "k_proj", "v_proj", "o_proj"], seed=22),
+                    synth_job("h3", 128, 16, 64, 128, r=8, targets=list(TARGETS), seed=23),
                 ]
                 for _ in range(2):
                     eng.iterate(jobs)
@@ -215,7 +215,7 @@ def _probe_static_cudagraph(base: Base, out: dict, synth_job):
     res = []
     prev = os.environ.get("SOUP_N1_GRAPH")
     try:
-        for bs, L in ((1, 128), (1, 256), (2, 256)):
+        for bs, L in ((1, 128), (1, 256)):
             try:
                 os.environ["SOUP_N1_GRAPH"] = "0"
                 e_eager = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
@@ -297,7 +297,10 @@ def _probe_split_step(base: Base, out: dict, synth_job):
                 tok = jr.next_step_tokens()
                 lr, rr, ntok, wt, wh = e0.prepare_split_step(jr)
                 spec_mini = {"r": jr.spec["r"], "alpha": jr.spec["alpha"], "targets": jr.spec["targets"]}
-                f1 = pool.submit(e1.compute_split_grads, spec_mini, rr, wh, wt)
+                def _helper():
+                    torch.cuda.set_device(1)
+                    return e1.compute_split_grads(spec_mini, rr, wh, wt)
+                f1 = pool.submit(_helper)
                 loc_l = e0.run_local_split_half(jr, lr, wt)
                 rem_res = f1.result()
                 e0.finish_split_step(jr, ntok, loc_l, rem_res, tok)
@@ -412,3 +415,8 @@ def sec_v14_probes(base: Base, out: dict, synth_job, kit: str | None = None):
     _probe_static_cudagraph(base, out, synth_job)
     _probe_split_step(base, out, synth_job)
     _probe_quality_rng(base, out, kit)
+
+
+def sec_v15_probes(base: Base, out: dict, synth_job):
+    _probe_static_cudagraph(base, out, synth_job)
+    _probe_split_step(base, out, synth_job)

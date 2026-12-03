@@ -394,6 +394,36 @@ print(json.dumps(summary, indent=1), flush=True)
 '''
 
 
+V15_SUITE = r'''
+import json, os, subprocess
+
+bench = json.load(open("/kaggle/working/bench.json"))
+cg_rows = [r for r in bench.get("v14_static_cudagraph", []) if "cg_ms" in r and r.get("param_rel_diff", 9) < 0.02 and r.get("loss_diff", 9) < 0.02]
+cg_ok = len(cg_rows) >= 1 and all(r["cg_ms"] < r["eager_ms"] for r in cg_rows)
+
+sp_rows = [r for r in (bench.get("v14_split_step") or []) if isinstance(r, dict) and "split_ms" in r and r.get("param_rel_diff", 9) < 0.02 and r.get("loss_diff", 9) < 0.02]
+split_ok = bool(sp_rows) and any(r["split_ms"] < r["single_ms"] for r in sp_rows)
+
+resolved = {
+    "SOUP_VARLEN_ATTN": "0",
+    "SOUP_CE_MODE": "vocab",
+    "SOUP_V_CHUNK": "8192",
+    "SOUP_SGMV": "1",
+    "SOUP_N1_GRAPH": "1" if cg_ok else "0",
+    "SOUP_ELASTIC_SPLIT": "1" if split_ok else "0",
+    "SOUP_PREEMPT_EVICT": "1",
+    "SOUP_SHUFFLE_MODE": "torch",
+}
+print("V15 RESOLVED FLAGS:", resolved, flush=True)
+
+env = os.environ.copy()
+env.update(resolved)
+subprocess.run(f"bash {KIT}/run_stand.sh /kaggle/working/solution /kaggle/working/stand-out",
+               shell=True, check=True, env=env)
+subprocess.run("rm -rf /kaggle/working/stand-out/drive/adapters /kaggle/working/stand-out/iso/adapters", shell=True)
+'''
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
@@ -413,6 +443,8 @@ def main():
                     help="dev only: bench (latency,mb,compile_stress) + 3-cfg steady/tiny sweep + full stand on winner")
     ap.add_argument("--v14", action="store_true",
                     help="dev only: run v14 T4 kernel/graph/split probes + steady/tiny/hetero stand on winners")
+    ap.add_argument("--v15", action="store_true",
+                    help="dev only: run v15 static CG + 2-GPU split probes, then full 4-scenario stand on winners")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -554,6 +586,27 @@ print("SUITE:", json.dumps(json.load(open("/kaggle/working/sweep/suite.json")), 
 !python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=1)[:12000])"
 """),
             code(V14_SUITE),
+        ]
+    elif a.v15:
+        cells += [
+            md("""
+# `dev-v15`: Fixed `B=1` Static CUDA Graphs + `2-GPU Elastic Split` + Full 4-Scenario Stand
+
+1. Verifies `B=1` `StaticGraphRunner` parity/speedup and `2-GPU Split-Step` parity/speedup (`~60 s`).
+2. Runs full `run_stand.sh` with `VocabChunkedCE(8192)`, `TritonSGMV(r<=32)`, `StaticCUDAGraph(B=1)`, `ElasticSplit`, `PreEmptEvict`, and `SOUP_SHUFFLE_MODE=torch`.
+"""),
+            code("""
+!cd /kaggle/working/src && python tools/bench.py --sections v15 --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log
+!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=1)[:12000])"
+"""),
+            code(V15_SUITE),
+            code("""
+from IPython.display import display, Markdown
+print(open("/kaggle/working/stand-out/ready.txt").read())
+display(Markdown(open("/kaggle/working/stand-out/score.md").read()))
+import json
+print("SCORE:", json.load(open("/kaggle/working/stand-out/drive/score.json")))
+"""),
         ]
     else:
         if a.bench:
