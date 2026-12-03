@@ -398,8 +398,24 @@ V15_SUITE = r'''
 import json, os, subprocess
 
 bench = json.load(open("/kaggle/working/bench.json"))
-cg_rows = [r for r in bench.get("v14_static_cudagraph", []) if "cg_ms" in r and r.get("param_rel_diff", 9) < 0.02 and r.get("loss_diff", 9) < 0.02]
-cg_ok = len(cg_rows) >= 1 and all(r["cg_ms"] < r["eager_ms"] for r in cg_rows)
+cg_all = [r for r in bench.get("v14_static_cudagraph", []) if "cg_ms" in r]
+best_cg_ce, best_buckets = None, []
+for cg_ce in ("vocab", "triton"):
+    by_L = {}
+    for L in (128, 256):
+        sub = [r for r in cg_all if r.get("cg_ce") == cg_ce and r.get("L") == L]
+        if sub and all(
+            r.get("done_g") == r.get("done_e")
+            and r.get("ovf_g", 0) == 0
+            and r.get("param_rel_diff", 9) < 0.02
+            and r.get("loss_diff", 9) < 0.02
+            and r["cg_ms"] < r["eager_ms"]
+            for r in sub
+        ):
+            by_L[L] = sub
+    if len(by_L) > len(best_buckets):
+        best_cg_ce = cg_ce
+        best_buckets = sorted(by_L)
 
 sp_rows = [r for r in (bench.get("v14_split_step") or []) if isinstance(r, dict) and "split_ms" in r and r.get("param_rel_diff", 9) < 0.02 and r.get("loss_diff", 9) < 0.02]
 split_ok = bool(sp_rows) and any(r["split_ms"] < r["single_ms"] for r in sp_rows)
@@ -409,12 +425,14 @@ resolved = {
     "SOUP_CE_MODE": "vocab",
     "SOUP_V_CHUNK": "8192",
     "SOUP_SGMV": "1",
-    "SOUP_N1_GRAPH": "1" if cg_ok else "0",
+    "SOUP_N1_GRAPH": "1" if best_buckets else "0",
+    "SOUP_CG_CE": best_cg_ce or "vocab",
+    "SOUP_N1_BUCKETS": ",".join(str(x) for x in best_buckets) if best_buckets else "256",
     "SOUP_ELASTIC_SPLIT": "1" if split_ok else "0",
     "SOUP_PREEMPT_EVICT": "1",
     "SOUP_SHUFFLE_MODE": "torch",
 }
-print("V15 RESOLVED FLAGS:", resolved, flush=True)
+print("V16 RESOLVED FLAGS:", resolved, flush=True)
 
 env = os.environ.copy()
 env.update(resolved)

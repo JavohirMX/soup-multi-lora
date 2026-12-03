@@ -161,7 +161,7 @@ def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split
             try:
                 res = engine.compute_split_grads(spec, body["remote_rows"], body["weights_half"], body["weight"])
             except Exception:
-                res = ({"A": {}, "B": {}}, 0.0, True)
+                res = ("err", traceback.format_exc()[-500:])
             if split_resp_qs is not None:
                 split_resp_qs[body["reply_to"]].put((jid, res))
             outbox.put(("split_idle", idx, None))
@@ -241,6 +241,8 @@ def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split
                             r_jid, remote_res = split_resp_qs[idx].get(timeout=20.0)
                             if r_jid != j.id:
                                 raise RuntimeError("mismatched split reply")
+                            if isinstance(remote_res, tuple) and len(remote_res) == 2 and remote_res[0] == "err":
+                                raise RuntimeError(f"helper error: {remote_res[1]}")
                         except Exception:
                             # Peer died or failed; finish remote_rows locally cleanly
                             split_partner = None

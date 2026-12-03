@@ -414,6 +414,8 @@ class Engine:
                 a.clean_steps = 0
                 j.overflows += 1
                 self.stats["overflows"] += 1
+                if a.loss_scale <= 1.0 and j.overflows >= 24:
+                    raise RuntimeError(f"persistent gradient overflow on job {j.id} at scale={a.loss_scale}")
                 results.append((j, False))
                 continue
             torch.nn.utils.clip_grad_norm_(a.params, 1.0, foreach=dev.type == "cuda")
@@ -447,7 +449,7 @@ class Engine:
         dev = self.base.device
         loss_sum = torch.zeros(len(jobs), dtype=torch.float32, device=dev)
         ran_graph = False
-        if len(jobs) == 1 and self.graph_runner is not None and ntok[0] > 0:
+        if len(jobs) == 1 and jobs[0].overflows == 0 and self.graph_runner is not None and ntok[0] > 0:
             raw_loss = self.graph_runner.run_step(jobs[0], rows, weight_of[0])
             if raw_loss is not None:
                 loss_sum[0] = raw_loss

@@ -7,11 +7,22 @@ Fixes both dev-v11 (876 MB private pool bloat) and dev-v13 (AccumulateGrad strea
 """
 from __future__ import annotations
 
+import math
 import os
 import torch
 import torch.nn.functional as F
 
-from .model import TARGETS, Base, ChunkedCE, TritonChunkedCE, _HAS_TRITON, _qk_norm_rope_impl, _rms_impl, _silu_mul_impl
+from .model import (
+    TARGETS,
+    Base,
+    ChunkedCE,
+    TritonChunkedCE,
+    VocabChunkedCE,
+    _HAS_TRITON,
+    _qk_norm_rope_impl,
+    _rms_impl,
+    _silu_mul_impl,
+)
 
 
 class _StaticAdapterProxy:
@@ -23,8 +34,6 @@ class _StaticAdapterProxy:
         self.targets = set(TARGETS)
         self.A_slabs: dict[str, torch.Tensor] = {}
         self.B_slabs: dict[str, torch.Tensor] = {}
-        self.A_qkv = torch.zeros(base.n_layers, 3 * r_max, base.shapes["q_proj"][1], device=dev, dtype=dt)
-        self.A_gu = torch.zeros(base.n_layers, 2 * r_max, base.shapes["gate_proj"][1], device=dev, dtype=dt)
         for t in TARGETS:
             out_d, in_d = base.shapes[t]
             a = torch.zeros(base.n_layers, r_max, in_d, device=dev, dtype=dt, requires_grad=True)
@@ -80,12 +89,14 @@ class StaticGraphRunner:
         self.ce_chunk = ce_chunk
         self.r_max = r_max
         self.enabled = base.device.type == "cuda" and base.dtype == torch.float16
+        raw_b = os.environ.get("SOUP_N1_BUCKETS", "128,256")
+        self.allowed_L = tuple(sorted(int(x) for x in raw_b.split(",") if x.strip()))
         self.proxy = _StaticAdapterProxy(r_max, base) if self.enabled else None
         self.buckets: dict[tuple[int, int], dict] = {}
         self.failed_buckets: set[tuple[int, int]] = set()
 
     def can_run(self, job, rows) -> tuple[int, int] | None:
-        if not self.enabled:
+        if not self.enabled or not self.allowed_L or job.overflows > 0:
             return None
         s = job.spec
         if s["r"] > self.r_max or set(s["targets"]) != set(TARGETS):
@@ -94,10 +105,8 @@ class StaticGraphRunner:
         if B != 1:
             return None
         L_max = max(len(r[1]) for r in rows)
-        if L_max > 256:
-            return None
-        L_cap = 128 if L_max <= 128 else 256
-        if (B, L_cap) in self.failed_buckets:
+        L_cap = next((L for L in self.allowed_L if L_max <= L), None)
+        if L_cap is None or (B, L_cap) in self.failed_buckets:
             return None
         return (B, L_cap)
 
@@ -163,11 +172,15 @@ class StaticGraphRunner:
         tgt_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
         wts_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
         losses_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
-        use_triton_ce = _HAS_TRITON and os.environ.get("SOUP_TRITON_CE", "1") != "0"
+        cg_ce = os.environ.get("SOUP_CG_CE", "vocab")
+        v_chunk = int(os.environ.get("SOUP_V_CHUNK", "8192"))
+        use_triton_ce = _HAS_TRITON and cg_ce == "triton" and os.environ.get("SOUP_TRITON_CE", "1") != "0"
 
         def fwd_bwd():
             h = self._static_hidden(ids_buf, cos_buf, sin_buf, B, L_cap).index_select(0, pred_buf)
-            if use_triton_ce:
+            if cg_ce == "vocab":
+                losses = VocabChunkedCE.apply(h, self.base.lm_head, tgt_buf, v_chunk)
+            elif use_triton_ce:
                 losses = TritonChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
             else:
                 losses = ChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
@@ -184,6 +197,7 @@ class StaticGraphRunner:
             torch.cuda.current_stream(dev).wait_stream(s)
             torch.cuda.synchronize(dev)
 
+            self.proxy.zero_grads()
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, stream=s):
                 fwd_bwd()
@@ -208,8 +222,8 @@ class StaticGraphRunner:
     def warmup_common(self):
         if not self.enabled:
             return
-        for key in ((1, 128), (1, 256)):
-            self._get_or_capture(*key)
+        for L_cap in self.allowed_L:
+            self._get_or_capture(1, L_cap)
 
     def run_step(self, job, rows, weight: float) -> float | None:
         """Run one N=1 step via static CUDA Graph. Returns total raw loss sum or None on fallback."""
@@ -259,4 +273,7 @@ class StaticGraphRunner:
         self.proxy.copy_grads_to(job.adapter)
         if k_n == 0:
             return 0.0
-        return float(entry["losses"][:k_n].sum().item())
+        raw = float(entry["losses"][:k_n].sum().item())
+        if not math.isfinite(raw):
+            return None
+        return raw

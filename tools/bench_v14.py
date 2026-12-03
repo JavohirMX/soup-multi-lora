@@ -213,74 +213,102 @@ def _probe_sgmv(base: Base, out: dict, synth_job):
 
 def _probe_static_cudagraph(base: Base, out: dict, synth_job):
     res = []
-    prev = os.environ.get("SOUP_N1_GRAPH")
+    prev_ng = os.environ.get("SOUP_N1_GRAPH")
+    prev_cgce = os.environ.get("SOUP_CG_CE")
+    prev_ce = os.environ.get("SOUP_CE_MODE")
     try:
-        for bs, L in ((1, 128), (1, 256)):
-            try:
-                os.environ["SOUP_N1_GRAPH"] = "0"
-                e_eager = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
-                j_e = synth_job("eg", 64, bs, max(48, L // 2), int(L * 0.85), r=16, targets=list(TARGETS), seed=5)
-                j_g = copy.deepcopy(j_e)
-                for _ in range(2):
-                    e_eager.iterate([j_e])
-                _sync()
-                t0 = time.perf_counter()
-                for _ in range(8):
-                    e_eager.iterate([j_e])
-                _sync()
-                eager_ms = (time.perf_counter() - t0) / 8 * 1000
+        os.environ["SOUP_CE_MODE"] = "vocab"
+        for cg_ce in ("vocab", "triton"):
+            os.environ["SOUP_CG_CE"] = cg_ce
+            for bs, L, r in ((1, 128, 16), (1, 128, 8), (1, 256, 16)):
+                try:
+                    os.environ["SOUP_N1_GRAPH"] = "0"
+                    e_eager = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+                    j_e = synth_job("eg", 64, bs, max(48, L // 2), int(L * 0.85), r=r, targets=list(TARGETS), seed=5)
+                    j_g = copy.deepcopy(j_e)
+                    for _ in range(2):
+                        e_eager.iterate([j_e])
+                    _sync()
+                    t0 = time.perf_counter()
+                    for _ in range(8):
+                        e_eager.iterate([j_e])
+                    _sync()
+                    eager_ms = (time.perf_counter() - t0) / 8 * 1000
 
-                os.environ["SOUP_N1_GRAPH"] = "1"
-                e_cg = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
-                e_cg.graph_runner.warmup_common()
-                torch.cuda.reset_peak_memory_stats()
-                for _ in range(2):
-                    e_cg.iterate([j_g])
-                _sync()
-                t0 = time.perf_counter()
-                for _ in range(8):
-                    e_cg.iterate([j_g])
-                _sync()
-                cg_ms = (time.perf_counter() - t0) / 8 * 1000
+                    os.environ["SOUP_N1_GRAPH"] = "1"
+                    e_cg = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+                    e_cg.graph_runner.warmup_common()
+                    torch.cuda.reset_peak_memory_stats()
+                    for _ in range(2):
+                        e_cg.iterate([j_g])
+                    _sync()
+                    t0 = time.perf_counter()
+                    for _ in range(8):
+                        e_cg.iterate([j_g])
+                    _sync()
+                    cg_ms = (time.perf_counter() - t0) / 8 * 1000
 
-                p_e = torch.cat([p.detach().flatten() for p in j_e.adapter.params])
-                p_g = torch.cat([p.detach().flatten() for p in j_g.adapter.params])
-                rel_diff = round(float((p_e - p_g).norm() / (p_e.norm() + 1e-12)), 6)
-                rec = {
-                    "bs": bs,
-                    "L": L,
-                    "eager_ms": round(eager_ms, 1),
-                    "cg_ms": round(cg_ms, 1),
-                    "speedup": round(eager_ms / cg_ms, 2),
-                    "param_rel_diff": rel_diff,
-                    "loss_diff": round(abs(j_e.last_loss - j_g.last_loss), 5),
-                    "peak_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2),
-                }
-                del e_eager, e_cg, j_e, j_g
-                torch.cuda.empty_cache()
-            except Exception:
-                rec = {"bs": bs, "L": L, "error": traceback.format_exc()[-1000:]}
-            print("v14_static_cg", rec, flush=True)
-            res.append(rec)
+                    p_e = torch.cat([p.detach().flatten() for p in j_e.adapter.params])
+                    p_g = torch.cat([p.detach().flatten() for p in j_g.adapter.params])
+                    rel_diff = round(float((p_e - p_g).norm() / (p_e.norm() + 1e-12)), 6)
+                    loss_diff = round(abs(j_e.last_loss - j_g.last_loss), 5) if (j_e.last_loss is not None and j_g.last_loss is not None) else 999.0
+                    rec = {
+                        "cg_ce": cg_ce,
+                        "bs": bs,
+                        "L": L,
+                        "r": r,
+                        "eager_ms": round(eager_ms, 1),
+                        "cg_ms": round(cg_ms, 1),
+                        "speedup": round(eager_ms / cg_ms, 2),
+                        "done_e": j_e.done_steps,
+                        "done_g": j_g.done_steps,
+                        "ovf_g": j_g.overflows,
+                        "param_rel_diff": rel_diff,
+                        "loss_diff": loss_diff,
+                        "peak_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2),
+                    }
+                    del e_eager, e_cg, j_e, j_g
+                    torch.cuda.empty_cache()
+                except Exception:
+                    rec = {"cg_ce": cg_ce, "bs": bs, "L": L, "r": r, "error": traceback.format_exc()[-1000:]}
+                print("v14_static_cg", rec, flush=True)
+                res.append(rec)
     finally:
-        if prev is None:
-            os.environ.pop("SOUP_N1_GRAPH", None)
-        else:
-            os.environ["SOUP_N1_GRAPH"] = prev
+        for k, v in (("SOUP_N1_GRAPH", prev_ng), ("SOUP_CG_CE", prev_cgce), ("SOUP_CE_MODE", prev_ce)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     out["v14_static_cudagraph"] = res
 
 
+def _split_helper_proc(model_path: str, req_q, resp_q):
+    torch.cuda.set_device(1)
+    base1 = Base(model_path, torch.device("cuda:1"), torch.float16)
+    e1 = Engine(base1, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+    resp_q.put("ready")
+    while True:
+        msg = req_q.get()
+        if msg is None:
+            break
+        spec_mini, remote_rows, weights_half, weight = msg
+        res = e1.compute_split_grads(spec_mini, remote_rows, weights_half, weight)
+        resp_q.put(res)
+
+
 def _probe_split_step(base: Base, out: dict, synth_job):
-    import concurrent.futures
+    import multiprocessing as mp
     if torch.cuda.device_count() < 2:
         out["v14_split_step"] = {"skipped": "needs 2 GPUs"}
         return
     res = []
-    base1 = Base(base.path, torch.device("cuda:1"), torch.float16)
+    ctx = mp.get_context("spawn")
+    req_q, resp_q = ctx.Queue(), ctx.Queue()
+    proc = ctx.Process(target=_split_helper_proc, args=(base.path, req_q, resp_q))
+    proc.start()
     e0 = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
-    e1 = Engine(base1, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
     try:
+        assert resp_q.get(timeout=120) == "ready"
         for label, bs, lo, hi, r in (("steady_bs8", 8, 200, 500, 16), ("hetero_bs4", 4, 400, 1000, 32)):
             j_single = synth_job("sp", 64, bs, lo, hi, r=r, targets=list(TARGETS), seed=17)
             j_split = copy.deepcopy(j_single)
@@ -297,23 +325,18 @@ def _probe_split_step(base: Base, out: dict, synth_job):
                 tok = jr.next_step_tokens()
                 lr, rr, ntok, wt, wh = e0.prepare_split_step(jr)
                 spec_mini = {"r": jr.spec["r"], "alpha": jr.spec["alpha"], "targets": jr.spec["targets"]}
-                def _helper():
-                    torch.cuda.set_device(1)
-                    return e1.compute_split_grads(spec_mini, rr, wh, wt)
-                f1 = pool.submit(_helper)
+                req_q.put((spec_mini, rr, wh, wt))
                 loc_l = e0.run_local_split_half(jr, lr, wt)
-                rem_res = f1.result()
+                rem_res = resp_q.get(timeout=60)
                 e0.finish_split_step(jr, ntok, loc_l, rem_res, tok)
 
             for _ in range(2):
                 run_split_once(j_split)
-            torch.cuda.synchronize(0)
-            torch.cuda.synchronize(1)
+            _sync()
             t0 = time.perf_counter()
             for _ in range(5):
                 run_split_once(j_split)
-            torch.cuda.synchronize(0)
-            torch.cuda.synchronize(1)
+            _sync()
             split_ms = (time.perf_counter() - t0) / 5 * 1000
 
             p0 = torch.cat([p.detach().flatten() for p in j_single.adapter.params])
@@ -331,8 +354,14 @@ def _probe_split_step(base: Base, out: dict, synth_job):
     except Exception:
         res.append({"error": traceback.format_exc()[-1200:]})
     finally:
-        pool.shutdown(wait=False)
-        del e0, e1, base1
+        try:
+            req_q.put(None)
+        except Exception:
+            pass
+        proc.join(timeout=10)
+        if proc.is_alive():
+            proc.kill()
+        del e0
         torch.cuda.empty_cache()
     out["v14_split_step"] = res
 
