@@ -284,7 +284,7 @@ class Batch:
         if _TRITON_AVAIL and dev.type == "cuda" and os.environ.get("SOUP_VARLEN_ATTN", "0") == "1":
             self.varlen_plan = make_varlen_tile_plan(self.cu_seqlens, block_m=32, block_n=32)
 
-        use_sgmv = _TRITON_AVAIL and dev.type == "cuda" and os.environ.get("SOUP_SGMV", "0") == "1"
+        use_sgmv = _TRITON_AVAIL and dev.type == "cuda" and os.environ.get("SOUP_SGMV", "1") != "0"
         self.target_segs: dict[str, list[tuple[int, int, object]]] = {}
         self.target_group: dict[str, _TileGroup] = {}
         self.sgmv_group: dict[str, _SGMVGroup] = {}
@@ -710,7 +710,7 @@ class Forward:
     def token_losses(self, bt: Batch):
         """Per answer-token loss (fp32), aligned with bt.pred / bt.tgt / bt.wts."""
         h = self.hidden(bt).index_select(0, bt.pred)
-        ce_mode = os.environ.get("SOUP_CE_MODE", "triton")
+        ce_mode = os.environ.get("SOUP_CE_MODE", "vocab")
         if _HAS_TRITON and h.is_cuda and h.dtype == torch.float16 and ce_mode != "pytorch" and os.environ.get("SOUP_TRITON_CE", "1") != "0":
             if ce_mode == "vocab":
                 v_chunk = int(os.environ.get("SOUP_V_CHUNK", "8192"))

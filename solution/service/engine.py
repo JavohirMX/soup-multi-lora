@@ -284,7 +284,7 @@ class JobRun:
         n, bs = len(self.rows), spec["batch_size"]
         rng = random.Random(spec["seed"])
         len_jitter = float(os.environ.get("SOUP_LEN_JITTER", "-1.0"))
-        shuffle_mode = os.environ.get("SOUP_SHUFFLE_MODE", "python")
+        shuffle_mode = os.environ.get("SOUP_SHUFFLE_MODE", "torch")
         self.steps = []
         for ep in range(spec["epochs"]):
             if shuffle_mode == "torch":
