@@ -519,39 +519,57 @@ print_env_banner(COMMIT, KIT)
 """
         cells = [
             md("""
-# Multi-LoRA Fine-Tuning Service on One Frozen `Qwen3-0.6B` (`2× Tesla T4`)
+<a id="overview"></a>
+# Multi-LoRA Fine-Tuning Service on Frozen `Qwen3-0.6B` (`2× Tesla T4`)
 
-> **Production submission showcase** (`javohirmx/soup-multi-lora-service`) — serves concurrent tiered SFT LoRA jobs over HTTP (`/v1/jobs`) under Soup's exact `float32` optimizer, causal masking, and zero-leakage multi-tenant isolation contract.
+**Navigation:** [Overview](#overview) · [Architecture](#architecture) · [Environment & Harness](#harness) · [Live Scorecard & Telemetry](#scorecard) · [Contract Audit](#audit)
 
-### Core Architecture & Verified Design Pillars
+> **Submission Highlights (`javohirmx/soup-multi-lora-service`)**
+> - **Near-Ceiling Throughput**: Packs variable-length adapters with zero sequence padding across `2× Tesla T4` GPUs using fused base weights, `VocabChunkedCE`, and `TritonSGMVOp`.
+> - **Fast-Tier SLA Protection**: Central pull-queue scheduler with strict fast-first preemption (`PREEMPT_EVICT`) and **2-GPU elastic step-splitting** (`≥ 1,536` tok/step).
+> - **Strict Parity & Zero Leakage**: Frozen `fp16` base, `float32` per-adapter AdamW slabs, `torch` CPU-seeded step RNG, exact `soup-cli==0.78.0` formatting, and immediate adapter cleanup.
 
-| Layer | Design & Implementation | Verified Impact (`2× Tesla T4`) |
-|---|---|---|
-| **Base & Attention** | Frozen `fp16` `Qwen3-0.6B` with fused `qkv_proj` + `gate_up_proj`, `torch.compile(dynamic=True)` RMSNorm/RoPE/SwiGLU, hoisted `bt.pos` RoPE indexing, and zero-copy `B=1` direct SDPA | Eliminates 28× redundant tensor indexing & padding overhead across short single-row steps |
-| **Custom Kernels & VRAM** | `VocabChunkedCE(V=8192)` exact vocab-chunked cross-entropy + `TritonSGMVOp(r<=32)` fused segmented GEMM + tiled `torch.bmm` (`LORA_TILE_MAX=512`) with pre-concatenated `A_qkv`/`A_gu` slabs | `-0.51 GB` HBM (`1.73 → 1.22 GB`), `+6.6%` on short heterogeneous batches (`tiny_n8`), `0.0` exact CE parity |
-| **Dual-GPU Pull Scheduler** | Central fast-first pull queue (`DISPATCH_CAP=6144`), `LRSF` batch ordering above `120 s` slack (`EDF` fallback), immediate `PREEMPT_EVICT` on fast arrivals, and `0.25 s` idle work-stealing | Keeps `Fast p95 ≈ 0.44×–0.58×` vs reference while reaching `98%–99%` of the `0 ms` arrival ceiling on `Burst`/`Hetero` |
-| **2-GPU Elastic Step-Splitting** | When peer GPU is idle and `next_step_tokens >= 1536`, splits one step's sequences across both GPUs (`fp16` weight broadcast + `fp32` grad merge → single exact AdamW step) | `1.37×–1.57×` single-step speedup (`steady_bs8`), `1.21×–1.36×` (`hetero_bs4`), slashes heavy fast-job turnaround |
-| **Quality & Isolation** | `SOUP_SHUFFLE_MODE=torch` CPU-seeded step RNG, precomputed `pred_meta`, single consolidated GPU→CPU sync, overflow guards, and zero cross-adapter state leakage | `0` overflows, `0` OOMs, `186/186` quality pass (`|Δloss| ≤ 0.044`), Canary & garbage isolation `PASS` |
+---
+
+<a id="architecture"></a>
+## 1. Architecture & Verified Design Pillars
+
+| Layer | Component | Key Optimization | Verified Impact |
+|---|---|---|---|
+| **Base Model** | `model.py` · `Base`, `Forward` | Fused `qkv_proj` / `gate_up_proj`, compiled RMS/RoPE/SwiGLU, hoisted `bt.pos`, direct `B=1` SDPA | Cuts GEMM launches and indexing overhead by 28× per step |
+| **Kernels & VRAM** | `triton_kernels.py`, `model.py` | `VocabChunkedCE(V=8192)`, `TritonSGMVOp(r≤32)`, tiled `torch.bmm` (`tile≤512`) | **−0.51 GB** HBM, **+6.6%** short-tile throughput, exact CE parity |
+| **Dual-GPU Pull Queue** | `api.py`, `worker.py` | Fast-first dispatch (`_rr`), central batch pull (`CAP=6144`), `LRSF` above `120s` slack, `PREEMPT_EVICT` | Keeps Fast `p95 ~0.40×–0.72×`; reaches **99%** arrival ceiling on Burst |
+| **2-GPU Elastic Split** | `engine.py`, `worker.py` | Splits single large steps (`≥ 1,536` tok) across idle peer GPU via `fp16` weights / `fp32` grad merge | **1.37×–1.57×** single-step speedup; cuts heavy fast-job tail |
+| **Quality & Isolation** | `engine.py`, `export.py` | PyTorch-seeded epoch RNG (`torch` mode), overflow guards, 2-file `.tar` export, immediate GPU free | **0** overflows, **0** OOMs, `186/186` quality pass (`max Δloss ≤ 0.045`) |
+
+**Active Runtime Profile:** `MB_TOKENS=4096` · `ITER_TOKENS=4096` · `CE_MODE=vocab (V=8192)` · `SGMV=1 (r≤32)` · `ELASTIC_SPLIT=1 (≥1536 tok)` · `PREEMPT_EVICT=1` · `SHUFFLE=torch` · `N1_GRAPH=0`
+"""),
+            md("""
+<a id="harness"></a>
+## 2. Environment Setup & Full Competition Harness
+
+Clones the pinned GitHub commit, installs `soup-cli==0.78.0` constrained to Kaggle's preinstalled CUDA PyTorch build, and executes `run_stand.sh` across API checks, all four workload traces (**Steady**, **Burst**, **Hetero**, **Tiny**), **186-adapter** quality evaluation, and multi-tenant isolation.
 """),
             code(full_setup, hide_input=True),
-            md("""
-## 1. Full Competition Harness (`run_stand.sh`)
-
-Drives the live FastAPI service from cold readiness through API contract verification, all four open-seed workload traces (**Steady**, **Burst**, **Hetero**, **Tiny**), held-out `eval` quality across all **186** trained adapters, and multi-tenant gradient isolation.
-"""),
             code("""
-!PYTHONUNBUFFERED=1 bash {KIT}/run_stand.sh /kaggle/working/solution /kaggle/working/stand-out
+import sys
+sys.path.insert(0, "/kaggle/working/src")
+from tools.notebook_report import run_clean_stand
+run_clean_stand("/kaggle/working/solution", "/kaggle/working/stand-out", KIT)
 """),
             md("""
-## 2. Live Scorecard, Inline Visual Telemetry & Exactness Audit
+<a id="scorecard"></a>
+## 3. Live Scorecard, Inline Telemetry & Contract Audit
 
-Generated directly from `/kaggle/working/stand-out/` telemetry (`score.json`, `drive.json`, `quality.json`, `isolation.json`, and `solution.log`).
+Rendered directly from live `/kaggle/working/stand-out/` artifacts (`score.json`, `drive.json`, `quality.json`, `isolation.json`, and `solution.log`).
 """),
             code("""
 import sys
 sys.path.insert(0, "/kaggle/working/src")
+from IPython.display import Markdown, display
 from tools.notebook_report import display_audit_footer, display_notebook_report
 display_notebook_report("/kaggle/working/stand-out")
+display(Markdown('<a id="audit"></a>'))
 display_audit_footer("/kaggle/working/stand-out")
 !rm -rf /kaggle/working/stand-out/drive/adapters /kaggle/working/stand-out/iso/adapters
 """, hide_input=True),
