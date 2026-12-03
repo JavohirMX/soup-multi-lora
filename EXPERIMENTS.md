@@ -232,3 +232,37 @@ Submission notebook version 8 (`local/service-v8/`), pinned at code commit `bb86
 | Burst | 56/56 | 0.154 | **3.166** | 277.1 s (`2.1 s`) | 0.38 / 0.41 | 212 s | +0.0002 / 0.0168 |
 | Hetero | 30/30 | 0.188 | **1.240** | 338.7 s (`4.6 s`) | 0.47 / 0.56 | 73 s | +0.0000 / 0.0453 |
 | Tiny | 60/60 | 0.093 | **2.132** | 167.3 s (`11.1 s`) | 0.59 / 0.63 | 42 s | +0.0014 / 0.0689 |
+
+---
+
+## 12. Phase-3 Deep Probes & Engineering Fixes (`dev-v14` – `dev-v17`)
+
+### `dev-v14` (`c552efd` / `f43598d`, `COMPLETE`) — Kernel & Quality-RNG Probes (`local/dev-v14/`)
+
+- **`VocabChunkedCE(V_CHUNK=8192)`**: Replaced logit-row chunking with vocab-slice online logsumexp (`SOUP_CE_MODE=vocab`). Cut 2048-token CE fwd+bwd **`84.55 ms` → `82.05 ms`**, slashed activation peak VRAM **`1.73 GB → 1.22 GB` (`−0.51 GB`)**, with **`0.0` loss/grad diff**. **Confirmed.**
+- **`TritonSGMVOp` (`SOUP_SGMV=1`, gated `r <= 32`)**: Fused segmented GEMM over short multi-adapter tiles cut `tiny_n8` iteration latency **`615.7 ms → 577.4 ms` (`2,982 → 3,180 tok/s`, `+6.6%`)**; matched `_TileGroup` on `hetero_n4` (`549.3 → 555.1 ms`). **Confirmed.**
+- **`VarlenFlashAttention` (`32×32` pure-Triton, `num_stages=1`)**: Clean numerical parity (`0.00098` fwd, `0.00195–0.00391` bwd), **but** ran **`1,985.77 ms` vs `446.15 ms`** padded SDPA (`0.225×`). **Rejected (`SOUP_VARLEN_ATTN=0`).**
+- **`SOUP_SHUFFLE_MODE=torch` (`v14_quality_rng`)**: Replacing Python `random.shuffle()` with `torch.randperm(..., generator=...)` cut worst-case single-job validation Δ across outlier jobs: `ti-59` **`+0.06809 → +0.02305`**, `ti-04` **`+0.05295 → +0.00211`**, `he-13` **`+0.04588 → +0.00918`**, `st-21` **`+0.01385 → +0.00256`**. **Confirmed.**
+- **3-Scenario Verification (`Steady + Tiny + Hetero`, `PREEMPT_EVICT=1`, `ELASTIC_SPLIT=0`, `N1_GRAPH=0`)**: `ready=38.1 s`, Steady **`1.6557×`** (`p95=0.453`), Tiny **`2.1711×`** (`p95=0.611`, tail `8.09 s` vs `11.09 s`), Hetero **`1.2420×`**, `0` overflows, `0` OOMs (`10.42 / 9.60 GB`), `54` migrations.
+
+### `dev-v15`–`dev-v17` (`309f67a` → `a3bb31e`) — `StaticGraphRunner` & 2-GPU Elastic Split-Step Probes
+
+- **`dev-v15` (cancelled)**: Isolated `StaticGraphRunner` bugs (`api-probe` & `bf-05` hung retrying `B=1` `fp16` overflows in `(1, 128)`) and cross-thread `torch.compile` FX tracing errors in single-process `ThreadPoolExecutor` `_probe_split_step`.
+- **`dev-v16` (`b6a9d0e`, `COMPLETE`, Score `1.9208`, `p95=0.544`)**: Spawned `cuda:1` helper process for `_probe_split_step` (`steady_bs8`: `581.2 → 423.8 ms`, **`1.37×`**; `hetero_bs4`: `652.5 → 538.5 ms`, **`1.21×`**; `param_rel_diff ≤ 0.00068`). Live `ELASTIC_SPLIT=1` (`SPLIT_MIN_TOKENS=600`, `531` splits) compressed `bf-04` (`9.58 → 6.87 s`, `0.276×`) and Steady `batch` sum (`287.5 → 250.0 s`), **but** small `<1000`-token splits slowed `bf-00`/`bf-05`, and `fp16` `.grad` in `StaticGraphRunner` triggered `35` overflows.
+- **`dev-v17` (`a3bb31e`, `COMPLETE`, Score `1.9139`, `p95=0.565`, `0` overflows)**: Switched `_StaticAdapterProxy` and `_SplitHelperAdapter` to `fp32` leaf grads and raised **`SPLIT_MIN_TOKENS=1536`** (`155` splits, `0` overflows, `0` OOMs). Even on a slower T4 VM (`single_ms = 710.2 vs 581.2 ms`), `v14_split_step` hit **`1.57×`** (`steady_bs8`) and **`1.36×`** (`hetero_bs4`), **Burst hit `3.1671×`** (`bf-04 = 8.01 s`, `bf-05 = 2.00 s`), and `StaticGraphRunner` gated cleanly to `0` (`SOUP_N1_GRAPH=0`).
+
+## 13. Final Submission — `service-v10` (`c23e426` / `9fcc896`, `COMPLETE`)
+
+Promoted all validated winners (`VocabChunkedCE(8192)`, `TritonSGMV(r<=32)`, `SOUP_SHUFFLE_MODE=torch`, `ELASTIC_SPLIT=1` with `SPLIT_MIN_TOKENS=1536`, `PREEMPT_EVICT=1`, `SOUP_N1_GRAPH=0`) as production defaults in `c23e426` and upgraded `javohirmx/soup-multi-lora-service` **v10** (`9fcc896`, Hero Showcase notebook with inline scorecard + 4 telemetry charts) to **`COMPLETE`**.
+
+- **Score**: **`1.929`** (`1.9285`, **new best**, **`96.0%`** of the `2.0088` 0 ms open-seed arrival-schedule ceiling)
+- **Tie-break `fast_p95`**: **`0.547`**
+- **Gates**: `api: True`, `quality: True` (`0/186` failures, worst single adapter `+0.0446`), `isolation: True` (garbage shift `1.04e-5`), `all_four_scenarios: True`, `186/186` in SLA, ready in `62 s`
+- **Workers & Balance**: GPU 0/1 busy **`589.5 s / 603.2 s` (`1,192.6 s` total — `−155.5 s` / `−11.5%` less GPU time than `v8`)**, **`0` overflows** across `5,733` steps, **`0` OOMs** (`10.69 / 10.72 GB` peak), **`181` elastic split steps**, **`59` live migrations**
+
+| scenario | on time | gpu-h | ratio | makespan (`tail` after `max_arr`) | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 0.132 | **1.659** | 238.4 s (`15.9 s`) | 0.35 / 0.47 | 20 s | −0.0003 / 0.0227 |
+| Burst | 56/56 | 0.154 | **3.167** | 277.0 s (`2.0 s`) | 0.35 / 0.40 | **193 s** | +0.0010 / 0.0293 |
+| Hetero | 30/30 | 0.188 | **1.242** | 338.4 s (`4.3 s`) | 0.47 / 0.60 | 84 s | −0.0026 / 0.0130 |
+| Tiny | 60/60 | 0.093 | **2.120** | 168.3 s (`12.1 s`) | 0.62 / 0.72 | 40 s | −0.0009 / **0.0446** |

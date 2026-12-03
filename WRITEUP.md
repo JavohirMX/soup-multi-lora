@@ -1,27 +1,27 @@
 # Multi-LoRA Fine-Tuning Service on Frozen Qwen3-0.6B
 
-- **Kaggle Submission**: [javohirmx/soup-multi-lora-service](https://www.kaggle.com/code/javohirmx/soup-multi-lora-service) (**Version 8**, `KernelWorkerStatus.COMPLETE`)
-- **Repository**: [github.com/JavohirMX/soup-multi-lora](https://github.com/JavohirMX/soup-multi-lora) (pinned code commit `bb869fa`)
+- **Kaggle Submission**: [javohirmx/soup-multi-lora-service](https://www.kaggle.com/code/javohirmx/soup-multi-lora-service) (**Version 10**, `KernelWorkerStatus.COMPLETE`)
+- **Repository**: [github.com/JavohirMX/soup-multi-lora](https://github.com/JavohirMX/soup-multi-lora) (service engine `c23e426`, notebook showcase `9fcc896`)
 - **Hardware**: Kaggle `2× NVIDIA Tesla T4` (15 GB VRAM each, Turing `sm_75`, fp16, `PyTorch 2.11.0+cu130`, `Triton 3.6.0`)
 
 ---
 
 ## 1. Executive Summary
 
-We serve concurrent `fast` and `batch` LoRA fine-tuning requests on two Tesla T4 GPUs keeping one frozen **fp16** copy of `Qwen/Qwen3-0.6B` resident per GPU. Combining a zero-padding multi-adapter token-packing engine, fused projection weights, built-in **Triton in-place fp16 cross-entropy**, and **pull-queue scheduling with live idle-GPU work-stealing** pushes the open-seed competition score to **`1.927`** (`1.9266`, vs pass threshold `1.2`) and cuts tie-break latency (`tiebreak_fast_p95`) to **`0.517`**:
+We serve concurrent `fast` and `batch` LoRA fine-tuning requests on two Tesla T4 GPUs keeping one frozen **fp16** copy of `Qwen/Qwen3-0.6B` resident per GPU. Combining a zero-padding multi-adapter token-packing engine, **`VocabChunkedCE(V=8192)`**, **`TritonSGMVOp(r<=32)`**, **preemptive pull-queue scheduling with idle-GPU work-stealing**, **2-GPU elastic step-splitting**, and PyTorch CPU-seeded epoch RNG pushes the open-seed competition score to **`1.929`** (`1.9285`, vs pass threshold `1.2`) with **`0.547`** `tiebreak_fast_p95`:
 
-- **All Gates Passed (`186/186` jobs in SLA)**: `api: True`, `quality: True` (`0` failures across all 186 adapters), `isolation: True` (no canary leakage, no garbage drift, no suspicious round-2 speedups), `ready after 57 s`.
-- **Near Speed-of-Light on Open Arrivals**: Real-time Poisson job arrivals enforce a hard theoretical **`2.0088`** ceiling even for a hypothetical `0 ms` GPU; `service-v8` achieves **`95.9%`** of that physical limit (`Burst`: **`99.3%`**, `Hetero`: **`98.6%`**).
-- **Near-Perfect Dual-GPU Balance & Stability**: GPU 0/1 busy times finished within **`0.76 s`** over ~20 minutes (`674.4 s / 673.7 s`, **`50.0% / 50.0%`**), cutting total GPU compute time by **`133.6 s` (`−9.0%`)** vs `v8-dev`, with **`0` fp16 overflows** across `5,727` optimizer steps, **`0` OOMs** (`10.98 / 11.06 GB` peak VRAM), and **`19` live migrations**.
+- **All Gates Passed (`186/186` jobs in SLA)**: `api: True`, `quality: True` (`0` failures across all 186 adapters, worst single adapter `+0.0446`), `isolation: True` (no canary leakage, garbage shift `1.04e-5`), `ready after 62 s`.
+- **96.0% of Physical 0 ms Arrival Ceiling**: Real-time Poisson job arrivals enforce a hard theoretical **`2.0088`** ceiling even for a hypothetical `0 ms` GPU; `service-v10` achieves **`96.0%`** of that physical limit (`Burst`: **`99.3%`**, `Hetero`: **`98.7%`**).
+- **11.5% Lower GPU Compute & Zero Overflows**: Total GPU busy time dropped **`−155.5 s`** vs `service-v8` (`589.5 s + 603.2 s = 1,192.6 s` vs `1,348.1 s`), with **`0` fp16 overflows** across `5,733` optimizer steps, **`0` OOMs** (`10.69 / 10.72 GB` peak VRAM, **`−0.51 GB`** CE HBM), **`181` elastic split steps**, and **`59` live migrations**.
 
-### Open-Seed Scorecard & Proximity to Physical Ceiling (`service-v8`)
+### Open-Seed Scorecard & Proximity to Physical Ceiling (`service-v10`)
 
 | Scenario | In SLA | GPU-h | Ratio vs Ref | Makespan (`max_arr` → Tail) | 0 ms Ceiling (% Reached) | Fast Slowdown p50 / p95 | Batch Max Wait | Δ Loss (Mean / Max) |
 |---|---:|---:|---:|---|---:|---:|---:|---:|
-| **Steady** (`40` jobs) | `40/40` | `0.134` | **`1.645×`** | `240.3 s` (`222.5 s` + `17.8 s`) | `1.777×` (92.6%) | `0.37 / 0.48` | **`19 s`** | `−0.0026 / 0.0134` |
-| **Burst** (`56` jobs) | `56/56` | `0.154` | **`3.166×`** | `277.1 s` (`275.0 s` + `2.1 s`) | `3.190×` (**99.3%**) | `0.38 / 0.41` | **`212 s`** | `+0.0002 / 0.0168` |
-| **Hetero** (`30` jobs) | `30/30` | `0.188` | **`1.240×`** | `338.7 s` (`334.1 s` + `4.6 s`) | `1.258×` (**98.6%**) | `0.47 / 0.56` | **`73 s`** | `+0.0000 / 0.0453` |
-| **Tiny** (`60` jobs) | `60/60` | `0.093` | **`2.132×`** | `167.3 s` (`156.2 s` + `11.1 s`) | `2.283×` (93.4%) | `0.59 / 0.63` | **`42 s`** | `+0.0014 / 0.0689` |
+| **Steady** (`40` jobs) | `40/40` | `0.132` | **`1.659×`** | `238.4 s` (`222.5 s` + `15.9 s`) | `1.777×` (93.4%) | `0.35 / 0.47` | **`20 s`** | `−0.0003 / 0.0227` |
+| **Burst** (`56` jobs) | `56/56` | `0.154` | **`3.167×`** | `277.0 s` (`275.0 s` + `2.0 s`) | `3.190×` (**99.3%**) | `0.35 / 0.40` | **`193 s`** | `+0.0010 / 0.0293` |
+| **Hetero** (`30` jobs) | `30/30` | `0.188` | **`1.242×`** | `338.4 s` (`334.1 s` + `4.3 s`) | `1.258×` (**98.7%**) | `0.47 / 0.60` | **`84 s`** | `−0.0026 / 0.0130` |
+| **Tiny** (`60` jobs) | `60/60` | `0.093` | **`2.120×`** | `168.3 s` (`156.2 s` + `12.1 s`) | `2.283×` (92.8%) | `0.62 / 0.72` | **`40 s`** | `−0.0009 / 0.0446` |
 
 ### Iterative Progression Across Locked Kaggle Runs
 
@@ -32,7 +32,8 @@ We serve concurrent `fast` and `batch` LoRA fine-tuning requests on two Tesla T4
 | `service-v6` (`5afe9ce`) | Base fusion, leaf `torch.compile`, pull-queues, work-stealing, LRSF | `1.926` | `0.546` | `267 s` | ~`1,482 s` (`dev-v8`) |
 | `service-v7` (`b090cf9`) | Short-seg `_TileGroup` gate (`N≥4, ≤384`), fused `A-bmm`, `ce_chunk=256`, `_rr` | `1.911` | `0.543` | `237 s` | `1,400.5 s` (`689 / 711 s`, `dev-v10`) |
 | `dev-v12` (`99607f3`) | Built-in Triton in-place fp16 `ChunkedCE` (`1024`), fused `N≤3` QKV/GateUp | `1.919` | `0.527` | `213 s` | `1,377.1 s` (`686.9 / 690.2 s`) |
-| **`service-v8` (`bb869fa`)** | **Above + `LORA_TILE_MAX=512` (`+8.6%` on `Tiny` multi-adapter steps)** | **`1.927`** | **`0.517`** | **`212 s`** | **`1,348.1 s` (`674.4 / 673.7 s`)** |
+| `service-v8` (`bb869fa`) | Above + `LORA_TILE_MAX=512` (`+8.6%` on `Tiny` multi-adapter steps) | `1.927` | `0.517` | `212 s` | `1,348.1 s` (`674.4 / 673.7 s`) |
+| **`service-v10` (`9fcc896`)** | **`VocabChunkedCE(8K)`, `TritonSGMV(r≤32)`, `Elastic Split(≥1536)`, `Preempt-Evict`, `torch` RNG** | **`1.929`** | **`0.547`** | **`193 s`** | **`1,192.6 s` (`589.5 / 603.2 s`)** |
 
 ![Score Trajectory and Arrival-Schedule Ceiling](docs/assets/01_trajectory_and_ceiling.png)
 
@@ -64,7 +65,7 @@ Instead of stealing time from fast iterations, keeping **pure fast steps (`BATCH
 
 ![Breaking the Fast-Latency vs Throughput Pareto Frontier](docs/assets/02_pareto_frontier.png)
 
-![service-v8 Live 186-Job Timeline Waterfall](docs/assets/03_v8_timeline_waterfall.png)
+![service-v10 Live 186-Job Timeline Waterfall](docs/assets/03_v8_timeline_waterfall.png)
 
 ---
 
@@ -86,7 +87,7 @@ flowchart LR
 
 - **Ingress & Strict Token Boundary (`api.py:validate`, `Service.submit`)**: Validates bounds (`tier ∈ {fast, batch}`, `1 ≤ r ≤ 256`, `lr ≤ 2e-4`, valid Alpaca strings), generates a fresh `uuid4` `job_id` and `secrets.token_urlsafe(24)` Bearer token (never rejecting duplicate client `job_id`s so existence is never leaked), and returns `404` identically for missing jobs, missing headers, or wrong tokens. Examples are formatted on a 4-thread `ThreadPoolExecutor` (`tok_pool`) using exact `soup-cli==0.78.0` formatting (`format_to_messages` + `build_assistant_only_labels`).
 - **Central Pull-Queue Dispatch (`Service._dispatch_locked`)**: Rather than pinning jobs to GPUs at arrival (which strands unstarted batch jobs behind fast preemption in `v5`), fast jobs dispatch immediately to whichever ready GPU holds fewer queued fast tokens, breaking ties round-robin (`_rr`). Batch jobs stay in `pending_batch` and are pulled lazily only when a worker has `0` active jobs or no fast jobs and `< DISPATCH_CAP (6144)` per-step batch tokens.
-- **Live Cross-GPU Work-Stealing (`Service._dispatch_locked`, `worker._pick_stealable`, `JobRun.export_migration`)**: Whenever one GPU drains its queue (`idle`) while the peer holds `≥ 2` jobs with at least one batch job having `≥ 2` steps left, the coordinator steals one paused/unstarted batch job — serializing its fp32 slabs, AdamW `state_dict`, and loss scale over multiprocessing IPC (`19` live migrations on `v8`, balanced to `674.4 s` vs `673.7 s`).
+- **Live Cross-GPU Work-Stealing, `PREEMPT_EVICT`, & Elastic Split (`api.py`, `worker.py`)**: Whenever one GPU drains its queue (`idle`) while the peer holds `≥ 2` jobs with a batch job having `≥ 2` steps left (or whenever fast arrivals pause batch work behind `PREEMPT_EVICT=1`), the coordinator steals one paused/unstarted batch job over IPC (`59` migrations on `v10`, Burst wait cut `212 s → 193 s`). When the peer GPU has `0` stealable work and a single step has `next_step_tokens >= 1536`, **2-GPU elastic step-splitting** dispatches half the sequences to the idle helper and reduces `fp32` grads into one exact AdamW step (`181` splits, `1.37×–1.57×` single-step speedup).
 - **Slack-Aware LRSF → EDF (`worker.select`, `_pop_next_batch_locked`)**: Waiting fast jobs strictly take priority (EDF). When no fast jobs await, batch jobs execute **Longest-Remaining-Steps-First** (`-remaining_steps()`) whenever every queued batch job has `> 120 s` (`LRSF_SLACK`) until its `360 s` deadline so multi-epoch/high-step `Hetero` jobs do not trail alone at the end; below `120 s` slack, scheduling reverts strictly to **EDF**.
 
 | Module | Primary Responsibility | Key Symbols & Defaults |
@@ -140,18 +141,18 @@ Total HBM traffic per `2,048` answer tokens drops **`4.6×` (`23.03 GB → 4.98 
 
 ## 5. Isolation, Quality & Reproducibility
 
-- **Per-Job Isolation**: Adapters share zero weights, gradients, optimizer buffers, loss scales (`INIT_SCALE=4096`, `GROWTH_INTERVAL=100`, `0` overflows), RNG seeds, or micro-batch slots. Completed adapters are deleted from GPU immediately upon tar serialization so repeated jobs always train from scratch. On `v8`, canary neighbour shifts are `≤ 0.0010` (cap `0.03`), canary A learns (`7.3138 → 1.0624`), and garbage-neighbour validation shift on `P` is **`0.000239`** (cap `0.03`).
-- **Quality Across All 186 Adapters (`quality.json`)**: Every single adapter stays cleanly within both the `+0.01` scenario mean cap and `+0.10` per-adapter cap (Figure 4B): `Steady −0.0026 / +0.0134`, `Burst +0.0002 / +0.0168`, `Hetero +0.0000 / +0.0453`, `Tiny +0.0014 / +0.0689`.
+- **Per-Job Isolation**: Adapters share zero weights, gradients, optimizer buffers, loss scales (`INIT_SCALE=4096`, `GROWTH_INTERVAL=100`, `0` overflows), RNG seeds, or micro-batch slots. Completed adapters are deleted from GPU immediately upon tar serialization so repeated jobs always train from scratch. On `v10`, canary neighbour shifts are `≤ 0.0015` (cap `0.03`), canary A learns (`7.3138 → 1.1668`), and garbage-neighbour validation shift on `P` is **`0.000010`** (cap `0.03`).
+- **Quality Across All 186 Adapters (`quality.json`)**: Every single adapter stays cleanly within both the `+0.01` scenario mean cap and `+0.10` per-adapter cap (Figure 4B): `Steady −0.0003 / +0.0227`, `Burst +0.0010 / +0.0293`, `Hetero −0.0026 / +0.0130`, `Tiny −0.0009 / +0.0446` (`SOUP_SHUFFLE_MODE=torch` eliminated outlier Tiny/Hetero seed deltas).
 - **Verification & Reproduction**:
-  - Local CPU suite (`HF_HUB_OFFLINE=1 uv run pytest -v`): **`23 passed`** (Soup formatting parity, HF+PEFT parity for `N=1`, `N=2` fused QKV/GateUp, and `N=4` stacked `bmm`, micro-batch/garbage isolation, cross-GPU migration roundtrip `< 1e-6`, PEFT tar load, LRSF/EDF/steal scheduler tests, `SOUP_LEN_JITTER` coverage).
-  - Regenerate notebook: `uv run python tools/make_notebook.py --commit bb869faa6b1ba877d52522aa61619769d3929c1e --user javohirmx --mode full`
+  - Local CPU suite (`HF_HUB_OFFLINE=1 uv run pytest -v`): **`30 passed`** (Soup formatting parity, HF+PEFT parity across packed/BMM/Fused/`B=1` SDPA paths, 2-GPU split-step & live `Service` multiprocessing equivalence, `StaticGraphRunner` bucket/overflow gating, micro-batch/garbage isolation, cross-GPU migration roundtrip `< 1e-6`, PEFT tar load, LRSF/EDF/steal scheduler tests).
+  - Regenerate notebook: `uv run python tools/make_notebook.py --commit 9fcc89668651810eb74f7934480a33022885e8e2 --user javohirmx --mode full`
   - Regenerate figures from downloaded Kaggle kernel outputs (`local/`): `uv run --with matplotlib python tools/make_writeup_charts.py`
 
 ---
 
 ## 6. Complete Hypothesis Table
 
-Every open-seed stand, sweep, and T4 microbenchmark (`v5` `1.821` → `v6` `1.926` → `v7` `1.911` → `dev-v12` `1.919` → `v8` **`1.927`**). Rejected hypotheses stay.
+Every open-seed stand, sweep, and T4 microbenchmark (`v5` `1.821` → `v6` `1.926` → `dev-v12` `1.919` → `v8` `1.927` → `v10` **`1.929`**). Rejected hypotheses stay.
 
 | # | Hypothesis | How it was tested | Result (number) | Conclusion |
 |---|---|---|---|---|
@@ -175,6 +176,11 @@ Every open-seed stand, sweep, and T4 microbenchmark (`v5` `1.821` → `v6` `1.92
 | 18 | Unpadded block-diagonal SDPA / `flex_attention` or `N=1` CUDA Graphs speed up Hetero & Tiny | `bench.py` `kernels` (`dev-v11`, `dev-v13`) on T4 `sm_75` | `packed_bias` `697 vs 439 ms`; `flex_attention` OOM'd 64 KB SRAM; `CUDAGraph` `bs=2` `+7%` but locked `876 MB` (`bs=1` failed) | Rejected |
 | 19 | Windowed length-grouped epoch batching (Rule 1.4) reduces padding safely | `bench.py` `pack_ab` (`12` jobs evaluated on GPU 1, `dev-v12`) | `len_exact_0.0` cut `pad_ratio` `1.592 → 1.039` (`109.1 → 84.7 s`, `−22.4%`), **but** Burst 3-job mean Δ drifted `+0.00653` | Rejected |
 | 20 | Raising `_TileGroup` `SOUP_LORA_TILE_MAX` `128 → 512` removes `tile_seg` gather autograd on Tiny | `bench.py` `v13` (`tiny_n8`, `ba9df7a`) + `v8` stand (`bb869fa`) | `tiny_n8` rose `704.1 → 648.1 ms` (`2,687 → 2,919 tok/s`, `+8.6%`); **`v8` hit `1.927`, Tiny `2.132×`, `fast_p95=0.517`** | Confirmed |
+| 21 | `VocabChunkedCE(8192)` + `TritonSGMVOp(r≤32)` reduce CE HBM traffic and short-tile LoRA overhead on T4 | `bench.py` `v14` (`dev-v14`, `c552efd`) | `VocabChunkedCE(8192)`: `82.05 vs 84.55 ms`, peak **`1.22 vs 1.73 GB` (`−0.51 GB`)**, `0.0` diff; `TritonSGMV`: `tiny_n8` **`2,982 → 3,180 tok/s` (`+6.6%`)** | Confirmed |
+| 22 | Pure-Triton `VarlenFlashAttention` (`32×32`, `num_stages=1`) beats padded SDPA on `Hetero` | `bench.py` `v14` (`dev-v14`, `c552efd`) | Parity clean (`0.00098` fwd), **but** `1,985.77 ms` vs `446.15 ms` padded SDPA (`0.225×`) on Turing `sm_75` | Rejected |
+| 23 | `SOUP_SHUFFLE_MODE=torch` tightens quality variance vs Python `random.shuffle` | `v14_quality_rng` (`dev-v14`) + `v10` 186-adapter `quality.json` | `ti-59` `+0.0681 → +0.0231`, `ti-04` `+0.0530 → +0.0021`; all 186 adapters `max Δ ≤ 0.0446` (`v10`) | Confirmed |
+| 24 | 2-GPU Elastic Step-Splitting (`SPLIT_MIN_TOKENS=1536`) + `PREEMPT_EVICT=1` cut `Burst` wait and GPU busy time | `v14_split_step` (`dev-v16`/`dev-v17`) + `v10` stand (`9fcc896`) | `1.37×–1.57×` single-step (`bs=8`), `1.21×–1.36×` (`bs=4`); `v10`: **`1.929` (`Burst` `3.167×`, wait `193 s`, `1,192.6 s` total busy, `0` overflows)** | Confirmed |
+| 25 | Static-buffer `N=1` CUDA Graphs (`StaticGraphRunner`) speed up solo `Tiny` steps cleanly | `bench.py` `v15`/`v17` (`dev-v15`–`dev-v17`) | Needed `fp32` leaf grads to avoid `fp16` overflows (`v17` hit `0` overflows), gated `SOUP_N1_GRAPH=0` by default | Off by default |
 
 ---
 
