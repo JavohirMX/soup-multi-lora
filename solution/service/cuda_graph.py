@@ -1,0 +1,262 @@
+"""Static-buffer shared-pool CUDA Graph runner for N=1 small-batch (Tiny) steps.
+
+Fixes both dev-v11 (876 MB private pool bloat) and dev-v13 (AccumulateGrad stream invalidation) by:
+1. Decoupling static leaf LoRA weight/grad buffers from per-job Adapter / AdamW parameters.
+2. Sharing a single graph_pool_handle() across all captured (B, L_cap) buckets.
+3. Capturing strictly fwd + CE + backward on a warmed side stream, with pad positions masked by wts=0.
+"""
+from __future__ import annotations
+
+import os
+import torch
+import torch.nn.functional as F
+
+from .model import TARGETS, Base, ChunkedCE, TritonChunkedCE, _HAS_TRITON, _qk_norm_rope_impl, _rms_impl, _silu_mul_impl
+
+
+class _StaticAdapterProxy:
+    """Adapter-like view exposing pre-allocated static fp16 slabs for graph capture."""
+
+    def __init__(self, r_max: int, base: Base):
+        dev, dt = base.device, base.dtype
+        self.r = r_max
+        self.targets = set(TARGETS)
+        self.A_slabs: dict[str, torch.Tensor] = {}
+        self.B_slabs: dict[str, torch.Tensor] = {}
+        self.A_qkv = torch.zeros(base.n_layers, 3 * r_max, base.shapes["q_proj"][1], device=dev, dtype=dt)
+        self.A_gu = torch.zeros(base.n_layers, 2 * r_max, base.shapes["gate_proj"][1], device=dev, dtype=dt)
+        for t in TARGETS:
+            out_d, in_d = base.shapes[t]
+            a = torch.zeros(base.n_layers, r_max, in_d, device=dev, dtype=dt, requires_grad=True)
+            b = torch.zeros(base.n_layers, out_d, r_max, device=dev, dtype=dt, requires_grad=True)
+            a.grad = torch.zeros_like(a)
+            b.grad = torch.zeros_like(b)
+            self.A_slabs[t] = a
+            self.B_slabs[t] = b
+
+    def zero_grads(self):
+        for t in TARGETS:
+            self.A_slabs[t].grad.zero_()
+            self.B_slabs[t].grad.zero_()
+
+    def load_from(self, adapter):
+        r = adapter.r
+        with torch.no_grad():
+            for t in TARGETS:
+                a_src = adapter.A_slabs[t]
+                b_src = adapter.B_slabs[t]
+                a_dst = self.A_slabs[t]
+                b_dst = self.B_slabs[t]
+                if r < self.r:
+                    a_dst.zero_()
+                    b_dst.zero_()
+                a_dst[:, :r, :].copy_(a_src.to(a_dst.dtype))
+                b_dst[:, :, :r].copy_((b_src * adapter.scale).to(b_dst.dtype))
+
+    def copy_grads_to(self, adapter):
+        r = adapter.r
+        scale = adapter.scale
+        with torch.no_grad():
+            for t in TARGETS:
+                ag = self.A_slabs[t].grad[:, :r, :].float()
+                bg = self.B_slabs[t].grad[:, :, :r].float() * scale
+                a_p = adapter.A_slabs[t]
+                b_p = adapter.B_slabs[t]
+                if a_p.grad is None:
+                    a_p.grad = ag.clone()
+                else:
+                    a_p.grad.copy_(ag)
+                if b_p.grad is None:
+                    b_p.grad = bg.clone()
+                else:
+                    b_p.grad.copy_(bg)
+
+
+class StaticGraphRunner:
+    """Captures and replays N=1 (B in {1,2}, L in {128,256}) fwd+bwd graphs in a single shared pool."""
+
+    def __init__(self, base: Base, ce_chunk: int = 1024, r_max: int = 16):
+        self.base = base
+        self.ce_chunk = ce_chunk
+        self.r_max = r_max
+        self.enabled = base.device.type == "cuda" and base.dtype == torch.float16
+        self.pool = torch.cuda.graph_pool_handle() if self.enabled else None
+        self.proxy = _StaticAdapterProxy(r_max, base) if self.enabled else None
+        self.buckets: dict[tuple[int, int], dict] = {}
+        self.failed_buckets: set[tuple[int, int]] = set()
+
+    def can_run(self, job, rows) -> tuple[int, int] | None:
+        if not self.enabled:
+            return None
+        s = job.spec
+        if s["r"] > self.r_max or set(s["targets"]) != set(TARGETS):
+            return None
+        B = len(rows)
+        if B not in (1, 2):
+            return None
+        L_max = max(len(r[1]) for r in rows)
+        if L_max > 256:
+            return None
+        L_cap = 128 if L_max <= 128 else 256
+        if (B, L_cap) in self.failed_buckets:
+            return None
+        return (B, L_cap)
+
+    def _static_hidden(self, ids_buf, cos_buf, sin_buf, B: int, L_cap: int):
+        m = self.base
+        T = B * L_cap
+        h = F.embedding(ids_buf, m.embed)
+        px = self.proxy
+        for li in range(m.n_layers):
+            P = m.layers[li]
+            x = _rms_impl(h, P["in_norm"], m.eps)
+            qkv = F.linear(x, P["qkv_proj"])
+            q, k, v = qkv.split([m.q_dim, m.kv_dim, m.kv_dim], dim=-1)
+            w_qkv = torch.cat([px.A_slabs["q_proj"][li], px.A_slabs["k_proj"][li], px.A_slabs["v_proj"][li]], dim=0)
+            hq, hk, hv = F.linear(x, w_qkv).split(self.r_max, dim=-1)
+            q = q + F.linear(hq, px.B_slabs["q_proj"][li])
+            k = k + F.linear(hk, px.B_slabs["k_proj"][li])
+            v = v + F.linear(hv, px.B_slabs["v_proj"][li])
+
+            q = q.view(T, m.n_heads, m.head_dim)
+            k = k.view(T, m.n_kv, m.head_dim)
+            v = v.view(T, m.n_kv, m.head_dim)
+            q, k = _qk_norm_rope_impl(q, k, P["q_norm"], P["k_norm"], cos_buf, sin_buf, m.eps)
+            if not m.use_gqa:
+                rep = m.n_heads // m.n_kv
+                k = k.repeat_interleave(rep, dim=1)
+                v = v.repeat_interleave(rep, dim=1)
+            q4 = q.view(B, L_cap, m.n_heads, m.head_dim).transpose(1, 2)
+            k4 = k.view(B, L_cap, m.n_heads, m.head_dim).transpose(1, 2)
+            v4 = v.view(B, L_cap, m.n_heads, m.head_dim).transpose(1, 2)
+            o = F.scaled_dot_product_attention(q4, k4, v4, is_causal=True, enable_gqa=m.use_gqa)
+            o = o.transpose(1, 2).reshape(T, m.q_dim)
+
+            o_lin = F.linear(o, P["o_proj"]) + F.linear(F.linear(o, px.A_slabs["o_proj"][li]), px.B_slabs["o_proj"][li])
+            h = h + o_lin
+
+            x = _rms_impl(h, P["post_norm"], m.eps)
+            gu = F.linear(x, P["gate_up_proj"])
+            g, u = gu.chunk(2, dim=-1)
+            w_gu = torch.cat([px.A_slabs["gate_proj"][li], px.A_slabs["up_proj"][li]], dim=0)
+            hg, hu = F.linear(x, w_gu).split(self.r_max, dim=-1)
+            g = g + F.linear(hg, px.B_slabs["gate_proj"][li])
+            u = u + F.linear(hu, px.B_slabs["up_proj"][li])
+            act = _silu_mul_impl(torch.cat([g, u], dim=-1))
+            d_lin = F.linear(act, P["down_proj"]) + F.linear(F.linear(act, px.A_slabs["down_proj"][li]), px.B_slabs["down_proj"][li])
+            h = h + d_lin
+        return _rms_impl(h, m.norm, m.eps)
+
+    def _get_or_capture(self, B: int, L_cap: int) -> dict | None:
+        key = (B, L_cap)
+        if key in self.buckets:
+            return self.buckets[key]
+        if key in self.failed_buckets:
+            return None
+        dev = self.base.device
+        T = B * L_cap
+        n_pred = B * (L_cap - 1)
+        ids_buf = torch.zeros(T, dtype=torch.long, device=dev)
+        pos = torch.arange(L_cap, dtype=torch.long, device=dev).repeat(B)
+        cos_buf = self.base.cos[pos][:, None, :].contiguous()
+        sin_buf = self.base.sin[pos][:, None, :].contiguous()
+        pred_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
+        tgt_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
+        wts_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
+        use_triton_ce = _HAS_TRITON and os.environ.get("SOUP_TRITON_CE", "1") != "0"
+
+        def fwd_bwd():
+            h = self._static_hidden(ids_buf, cos_buf, sin_buf, B, L_cap).index_select(0, pred_buf)
+            if use_triton_ce:
+                losses = TritonChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
+            else:
+                losses = ChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
+            (losses * wts_buf).sum().backward()
+            return losses
+
+        try:
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    self.proxy.zero_grads()
+                    _ = fwd_bwd()
+            torch.cuda.current_stream(dev).wait_stream(s)
+            torch.cuda.synchronize(dev)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self.pool, stream=s):
+                losses_out = fwd_bwd()
+            torch.cuda.synchronize(dev)
+
+            entry = {
+                "graph": g,
+                "ids": ids_buf,
+                "pred": pred_buf,
+                "tgt": tgt_buf,
+                "wts": wts_buf,
+                "losses": losses_out,
+                "B": B,
+                "L_cap": L_cap,
+            }
+            self.buckets[key] = entry
+            return entry
+        except Exception:
+            self.failed_buckets.add(key)
+            return None
+
+    def warmup_common(self):
+        if not self.enabled:
+            return
+        for key in ((1, 128), (1, 256), (2, 128), (2, 256)):
+            self._get_or_capture(*key)
+
+    def run_step(self, job, rows, weight: float) -> float | None:
+        """Run one N=1 step via static CUDA Graph. Returns total raw loss sum or None on fallback."""
+        key = self.can_run(job, rows)
+        if key is None:
+            return None
+        entry = self._get_or_capture(*key)
+        if entry is None:
+            return None
+        B, L_cap = key
+        T = B * L_cap
+        n_pred = B * (L_cap - 1)
+
+        ids_host = [0] * T
+        pred_list, tgt_list = [], []
+        for b, row in enumerate(rows):
+            x, lab = row[1], row[2]
+            n = len(x)
+            base_off = b * L_cap
+            ids_host[base_off:base_off + n] = x
+            if len(row) >= 5:
+                for off, yt in zip(row[3], row[4]):
+                    pred_list.append(base_off + off)
+                    tgt_list.append(yt)
+            else:
+                for j in range(n - 1):
+                    yt = lab[j + 1]
+                    if yt != -100:
+                        pred_list.append(base_off + j)
+                        tgt_list.append(yt)
+
+        k_n = len(pred_list)
+        if k_n > n_pred:
+            return None
+        wts_host = [weight] * k_n + [0.0] * (n_pred - k_n)
+        pred_host = pred_list + [0] * (n_pred - k_n)
+        tgt_host = tgt_list + [0] * (n_pred - k_n)
+
+        entry["ids"].copy_(torch.tensor(ids_host, dtype=torch.long))
+        entry["pred"].copy_(torch.tensor(pred_host, dtype=torch.long))
+        entry["tgt"].copy_(torch.tensor(tgt_host, dtype=torch.long))
+        entry["wts"].copy_(torch.tensor(wts_host, dtype=torch.float32))
+
+        self.proxy.load_from(job.adapter)
+        self.proxy.zero_grads()
+        entry["graph"].replay()
+        self.proxy.copy_grads_to(job.adapter)
+        if k_n == 0:
+            return 0.0
+        return float(entry["losses"][:k_n].sum().item())

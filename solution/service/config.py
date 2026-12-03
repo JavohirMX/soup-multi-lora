@@ -25,6 +25,10 @@ GRAD_CKPT = _f("SOUP_GRAD_CKPT", 0)
 LEN_JITTER = float(os.environ.get("SOUP_LEN_JITTER", "-1.0"))  # <0: random step order; >=0: length-grouped + jitter
 ADAPTER_MEM_GB = _f("SOUP_ADAPTER_MEM_GB", 6.0)  # resident adapter weights + grads + Adam states per GPU
 N_WORKERS = _f("SOUP_WORKERS", 0)             # 0: one per visible GPU
+ELASTIC_SPLIT = _f("SOUP_ELASTIC_SPLIT", 1)   # 1: split lone/fast steps across idle peer GPU
+SPLIT_MIN_TOKENS = _f("SOUP_SPLIT_MIN_TOKENS", 600)
+PREEMPT_EVICT = _f("SOUP_PREEMPT_EVICT", 1)   # 1: immediately migrate batch jobs paused behind fast arrivals
+STEAL_COOLDOWN_S = float(os.environ.get("SOUP_STEAL_COOLDOWN", "0.25"))
 
 BATCH_WINDOW = 360.0
 FAST_MIN = 60.0

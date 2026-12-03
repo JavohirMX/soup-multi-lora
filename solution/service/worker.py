@@ -102,7 +102,7 @@ def _pick_stealable(jobs: dict) -> object | None:
     return max(cands, key=lambda j: (j.adapter is None, j.remaining_steps(), j.remaining_tokens))
 
 
-def worker_main(idx, device, model_path, inbox, outbox):
+def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split_resp_qs=None):
     import torch
 
     from .engine import Engine, JobRun
@@ -117,6 +117,8 @@ def worker_main(idx, device, model_path, inbox, outbox):
     engine = Engine(base, **C.engine_kwargs())
     if os.environ.get("SOUP_SKIP_WARMUP") != "1":
         warmup(engine, JobRun)
+        if engine.graph_runner is not None:
+            engine.graph_runner.warmup_common()
     if dev.type == "cuda":
         torch.cuda.synchronize()
     outbox.put(("ready", idx, None))
@@ -125,6 +127,9 @@ def worker_main(idx, device, model_path, inbox, outbox):
     failures: dict[str, int] = {}
     budget = C.ADAPTER_MEM_GB * 2 ** 30
     last_stats = 0.0
+    split_partner: int | None = None
+    split_specs: dict[str, dict] = {}
+    split_sent_spec: set[str] = set()
 
     def export(jid, state, spec, loss, steps):
         try:
@@ -135,6 +140,7 @@ def worker_main(idx, device, model_path, inbox, outbox):
             outbox.put(("failed", jid, traceback.format_exc()[-2000:]))
 
     def handle_msg(msg):
+        nonlocal split_partner
         kind, body = msg
         if kind == "stop":
             return False
@@ -143,6 +149,22 @@ def worker_main(idx, device, model_path, inbox, outbox):
         elif kind == "resume":
             jr = JobRun.from_migration(body, base)
             jobs[jr.id] = jr
+        elif kind == "split_partner":
+            split_partner = body
+        elif kind == "split_work":
+            jid = body["job_id"]
+            if body.get("spec") is not None:
+                if len(split_specs) > 64:
+                    split_specs.clear()
+                split_specs[jid] = body["spec"]
+            spec = split_specs[jid]
+            try:
+                res = engine.compute_split_grads(spec, body["remote_rows"], body["weights_half"], body["weight"])
+            except Exception:
+                res = ({"A": {}, "B": {}}, 0.0, True)
+            if split_resp_qs is not None:
+                split_resp_qs[body["reply_to"]].put((jid, res))
+            outbox.put(("split_idle", idx, None))
         elif kind == "steal":
             target_idx = body
             victim = _pick_stealable(jobs)
@@ -157,6 +179,19 @@ def worker_main(idx, device, model_path, inbox, outbox):
                 outbox.put(("migrate", victim.id, {"to": target_idx, "from": idx, "payload": payload}))
         return True
 
+    def _emit_results(res):
+        for j, ok in res:
+            if j.done_steps >= j.total_steps:
+                state = j.adapter.state_for_export()
+                jobs.pop(j.id, None)
+                split_sent_spec.discard(j.id)
+                j.adapter = None
+                threading.Thread(target=export, args=(j.id, state, j.spec, j.last_loss, j.done_steps),
+                                 daemon=True).start()
+            elif ok:
+                outbox.put(("progress", j.id, {"done_steps": j.done_steps, "loss": j.last_loss,
+                                               "remaining_tokens": j.remaining_tokens}))
+
     while True:
         if not jobs:
             outbox.put(("idle", idx, None))
@@ -170,11 +205,50 @@ def worker_main(idx, device, model_path, inbox, outbox):
         if not jobs:
             continue
 
+        def _can_split(sel) -> bool:
+            if (not C.ELASTIC_SPLIT or split_partner is None or split_partner == idx
+                    or peer_inboxes is None or split_resp_qs is None or len(sel) != 1):
+                return False
+            j = sel[0]
+            return (len(j.steps[j.done_steps]) >= 2 and j.remaining_steps() >= 1
+                    and j.next_step_tokens() >= C.SPLIT_MIN_TOKENS)
+
         def run(sel):
+            nonlocal split_partner
             for j in sel:
                 if j.adapter is None and j.done_steps == 0:
                     outbox.put(("running", j.id, None))
             try:
+                if _can_split(sel):
+                    j = sel[0]
+                    step_tokens = j.next_step_tokens()
+                    local_rows, remote_rows, total_ntok, weight, weights_half = engine.prepare_split_step(j)
+                    if local_rows and remote_rows and total_ntok > 0:
+                        spec_mini = None
+                        if j.id not in split_sent_spec:
+                            spec_mini = {"r": j.spec["r"], "alpha": j.spec["alpha"], "targets": j.spec["targets"]}
+                            split_sent_spec.add(j.id)
+                        peer_inboxes[split_partner].put(("split_work", {
+                            "job_id": j.id,
+                            "spec": spec_mini,
+                            "remote_rows": remote_rows,
+                            "weight": weight,
+                            "weights_half": weights_half,
+                            "reply_to": idx,
+                        }))
+                        local_loss = engine.run_local_split_half(j, local_rows, weight)
+                        try:
+                            r_jid, remote_res = split_resp_qs[idx].get(timeout=20.0)
+                            if r_jid != j.id:
+                                raise RuntimeError("mismatched split reply")
+                        except Exception:
+                            # Peer died or failed; finish remote_rows locally cleanly
+                            split_partner = None
+                            remote_loss = engine.run_local_split_half(j, remote_rows, weight)
+                            remote_res = ({"A": {}, "B": {}}, remote_loss, False)
+                        res = engine.finish_split_step(j, total_ntok, local_loss, remote_res, step_tokens)
+                        _emit_results(res)
+                        return True
                 res = engine.iterate(sel)
             except Exception:
                 tb = traceback.format_exc()
@@ -190,16 +264,7 @@ def worker_main(idx, device, model_path, inbox, outbox):
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
                 return False
-            for j, ok in res:
-                if j.done_steps >= j.total_steps:
-                    state = j.adapter.state_for_export()
-                    jobs.pop(j.id, None)
-                    j.adapter = None
-                    threading.Thread(target=export, args=(j.id, state, j.spec, j.last_loss, j.done_steps),
-                                     daemon=True).start()
-                elif ok:
-                    outbox.put(("progress", j.id, {"done_steps": j.done_steps, "loss": j.last_loss,
-                                                   "remaining_tokens": j.remaining_tokens}))
+            _emit_results(res)
             return True
 
         resident = sum(adapter_bytes(j.spec, base.shapes, base.n_layers) for j in jobs.values() if j.adapter)

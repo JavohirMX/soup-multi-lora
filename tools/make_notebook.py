@@ -323,6 +323,77 @@ subprocess.run("rm -rf /kaggle/working/stand-out/drive/adapters /kaggle/working/
 '''
 
 
+V14_SUITE = r'''
+import json, os, signal, subprocess, time, urllib.request
+
+bench = json.load(open("/kaggle/working/bench.json"))
+va = bench.get("v14_varlen_attn", {})
+va_e2e = {r["varlen"]: r["tok_per_s"] for r in va.get("hetero_n4_e2e", []) if "tok_per_s" in r}
+varlen_ok = ("error" not in va and va.get("o_max_diff", 9) < 0.02 and va.get("dq_max_diff", 9) < 0.05
+             and va_e2e.get(1, 0) > va_e2e.get(0, 1e9))
+
+ce_rows = [r for r in bench.get("v14_ce", []) if "ms" in r and r.get("loss_diff", 9) < 0.01]
+best_ce = min(ce_rows, key=lambda r: r["ms"]) if ce_rows else {"mode": "triton_1024"}
+ce_mode = "vocab" if best_ce["mode"].startswith("vocab") else "triton"
+v_chunk = best_ce["mode"].split("_")[1] if ce_mode == "vocab" else "8192"
+
+sg_rows = [r for r in bench.get("v14_sgmv", []) if r.get("regime") == "tiny_n8" and "tok_per_s" in r]
+sg_map = {r["sgmv"]: r["tok_per_s"] for r in sg_rows}
+sgmv_ok = sg_map.get(1, 0) > sg_map.get(0, 1e9)
+
+cg_rows = [r for r in bench.get("v14_static_cudagraph", []) if "cg_ms" in r and r.get("param_rel_diff", 9) < 0.02]
+cg_ok = len(cg_rows) >= 2 and all(r["cg_ms"] < r["eager_ms"] for r in cg_rows)
+
+sp_rows = [r for r in (bench.get("v14_split_step") or []) if isinstance(r, dict) and "split_ms" in r and r.get("param_rel_diff", 9) < 0.02]
+split_ok = bool(sp_rows) and any(r["split_ms"] < r["single_ms"] for r in sp_rows)
+
+resolved = {
+    "SOUP_VARLEN_ATTN": "1" if varlen_ok else "0",
+    "SOUP_CE_MODE": ce_mode,
+    "SOUP_V_CHUNK": str(v_chunk),
+    "SOUP_SGMV": "1" if sgmv_ok else "0",
+    "SOUP_N1_GRAPH": "1" if cg_ok else "0",
+    "SOUP_ELASTIC_SPLIT": "1" if split_ok else "0",
+    "SOUP_PREEMPT_EVICT": "1",
+}
+print("V14 RESOLVED FLAGS:", resolved, flush=True)
+
+OUT = "/kaggle/working/stand-out"
+os.makedirs(OUT, exist_ok=True)
+env = os.environ.copy()
+env.update(resolved)
+svc = subprocess.Popen("cd /kaggle/working/solution && exec bash run.sh > /kaggle/working/stand-out/solution.log 2>&1",
+                       shell=True, start_new_session=True, env=env)
+t0 = time.time()
+while True:
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+        break
+    except Exception:
+        time.sleep(2)
+        assert time.time() - t0 < 300 and svc.poll() is None, open(OUT + "/solution.log").read()[-4000:]
+ready_s = round(time.time() - t0, 1)
+print(f"ready after {ready_s}s", flush=True)
+try:
+    subprocess.run(f"cd {KIT} && python stand_drive.py --reference reference.json --out {OUT}/drive --scenarios steady,tiny,hetero",
+                   shell=True, check=True)
+finally:
+    os.killpg(svc.pid, signal.SIGTERM)
+    time.sleep(8)
+subprocess.run(f"cd {KIT} && python stand_quality.py --drive {OUT}/drive --reference reference.json || true", shell=True)
+subprocess.run(f"rm -rf {OUT}/drive/adapters", shell=True)
+d = json.load(open(f"{OUT}/drive/drive.json"))
+summary = {
+    "resolved": resolved,
+    "ready_s": ready_s,
+    "scenarios": {k: v["metrics"] for k, v in d["scenarios"].items()},
+    "counters": d.get("stats", {}).get("counters"),
+}
+json.dump(summary, open("/kaggle/working/v14_summary.json", "w"), indent=1)
+print(json.dumps(summary, indent=1), flush=True)
+'''
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
@@ -340,6 +411,8 @@ def main():
                     help="dev only: compile bench, then the full stand at batch fill 2048")
     ap.add_argument("--exp-suite", action="store_true",
                     help="dev only: bench (latency,mb,compile_stress) + 3-cfg steady/tiny sweep + full stand on winner")
+    ap.add_argument("--v14", action="store_true",
+                    help="dev only: run v14 T4 kernel/graph/split probes + steady/tiny/hetero stand on winners")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -467,6 +540,20 @@ import json
 print("SCORE:", json.load(open("/kaggle/working/stand-out/drive/score.json")))
 print("SUITE:", json.dumps(json.load(open("/kaggle/working/sweep/suite.json")), indent=1)[:8000])
 """),
+        ]
+    elif a.v14:
+        cells += [
+            md("""
+# `dev-v14`: Moonshot Turing Kernels, Static CUDA Graphs & 2-GPU Elastic Step-Splitting
+
+1. Benchmarks `VarlenFlashAttention`, `VocabChunkedCE`, `TritonSGMV`, `StaticCUDAGraph (N=1)`, `2-GPU Split-Step`, and `Quality RNG`.
+2. Resolves parity-verified winning flags and runs `Steady + Tiny + Hetero` + `stand_quality.py`.
+"""),
+            code("""
+!cd /kaggle/working/src && python tools/bench.py --sections v14 --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log
+!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=1)[:12000])"
+"""),
+            code(V14_SUITE),
         ]
     else:
         if a.bench:

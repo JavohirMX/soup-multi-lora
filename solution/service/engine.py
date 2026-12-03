@@ -73,6 +73,8 @@ class Adapter:
         self.clean_steps = 0
         self._half_A: dict[str, torch.Tensor] | None = None
         self._half_B: dict[str, torch.Tensor] | None = None
+        self._half_A_qkv: torch.Tensor | None = None
+        self._half_A_gu: torch.Tensor | None = None
 
     def _init_opt(self, lr: float):
         cuda = self.device.type == "cuda"
@@ -82,10 +84,22 @@ class Adapter:
     def cast(self):
         self._half_A = {t: slab.to(self.dtype) for t, slab in self.A_slabs.items()}
         self._half_B = {t: (slab * self.scale).to(self.dtype) for t, slab in self.B_slabs.items()}
+        if "q_proj" in self._half_A and "k_proj" in self._half_A and "v_proj" in self._half_A:
+            self._half_A_qkv = torch.cat(
+                [self._half_A["q_proj"], self._half_A["k_proj"], self._half_A["v_proj"]], dim=1
+            )
+        else:
+            self._half_A_qkv = None
+        if "gate_proj" in self._half_A and "up_proj" in self._half_A:
+            self._half_A_gu = torch.cat([self._half_A["gate_proj"], self._half_A["up_proj"]], dim=1)
+        else:
+            self._half_A_gu = None
 
     def uncast(self):
         self._half_A = None
         self._half_B = None
+        self._half_A_qkv = None
+        self._half_A_gu = None
 
     def half_weights(self, li: int, name: str):
         if self._half_A is None or name not in self._half_A:
@@ -127,6 +141,31 @@ class Adapter:
                 out[f"{p}.lora_A.weight"] = ag[li]
                 out[f"{p}.lora_B.weight"] = bg[li]
         return out
+
+    def export_split_weights(self) -> dict:
+        """Lightweight half-precision weights for 2-GPU split-step helper."""
+        return {
+            "A": {t: w.detach().to(self.dtype).cpu().contiguous() for t, w in self.A_slabs.items()},
+            "B": {t: (w.detach() * self.scale).to(self.dtype).cpu().contiguous() for t, w in self.B_slabs.items()},
+        }
+
+    def add_split_grads(self, remote_grads: dict):
+        """Accumulate fp32 CPU gradients returned by a 2-GPU split-step helper."""
+        dev = self.device
+        with torch.no_grad():
+            for t in TARGETS:
+                if t not in self.A_slabs:
+                    continue
+                ag = remote_grads["A"].get(t)
+                bg = remote_grads["B"].get(t)
+                if ag is not None:
+                    a_p = self.A_slabs[t]
+                    ag_d = ag.to(device=dev, dtype=torch.float32)
+                    a_p.grad = ag_d if a_p.grad is None else a_p.grad + ag_d
+                if bg is not None:
+                    b_p = self.B_slabs[t]
+                    bg_d = bg.to(device=dev, dtype=torch.float32)
+                    b_p.grad = bg_d if b_p.grad is None else b_p.grad + bg_d
 
     def export_migration(self) -> dict:
         """Serialize weights, optimizer state, and loss scale to CPU for cross-GPU migration."""
@@ -173,6 +212,52 @@ class Adapter:
         return ad
 
 
+class _SplitHelperAdapter:
+    """Ephemeral optimizer-free adapter view used by a helper GPU during a 2-GPU split step."""
+
+    def __init__(self, spec: dict, weights_half: dict, base: Base):
+        self.r = spec["r"]
+        self.scale = spec["alpha"] / spec["r"]
+        self.targets = set(spec["targets"])
+        self.dtype = base.dtype
+        self.device = base.device
+        self.A_slabs: dict[str, torch.Tensor] = {}
+        self.B_slabs: dict[str, torch.Tensor] = {}
+        self._half_A: dict[str, torch.Tensor] = {}
+        self._half_B: dict[str, torch.Tensor] = {}
+        for t in TARGETS:
+            if t not in self.targets:
+                continue
+            a = weights_half["A"][t].to(device=self.device, dtype=self.dtype).requires_grad_()
+            b = weights_half["B"][t].to(device=self.device, dtype=self.dtype).requires_grad_()
+            self.A_slabs[t] = a
+            self.B_slabs[t] = b
+            self._half_A[t] = a
+            self._half_B[t] = b
+        self._half_A_qkv = (
+            torch.cat([self._half_A["q_proj"], self._half_A["k_proj"], self._half_A["v_proj"]], dim=1)
+            if {"q_proj", "k_proj", "v_proj"} <= self.targets else None
+        )
+        self._half_A_gu = (
+            torch.cat([self._half_A["gate_proj"], self._half_A["up_proj"]], dim=1)
+            if {"gate_proj", "up_proj"} <= self.targets else None
+        )
+
+    def cast(self):
+        pass
+
+    def uncast(self):
+        pass
+
+    def half_weights(self, li: int, name: str):
+        if name not in self._half_A:
+            return None
+        return self._half_A[name][li], self._half_B[name][li]
+
+    def half_slab(self, name: str):
+        return self._half_A[name], self._half_B[name]
+
+
 class JobRun:
     """Worker-side state of one job: its rows, the step plan and, once started, its adapter."""
 
@@ -180,15 +265,30 @@ class JobRun:
         self.spec = spec
         self.id = spec["id"]
         self.rows = spec["rows"]
-        self.ntok = [sum(1 for x in lab[1:] if x != -100) for _, lab in self.rows]
+        self.pred_meta = []
+        self.ntok = []
+        for _, lab in self.rows:
+            offs, tgts = [], []
+            for j in range(len(lab) - 1):
+                yt = lab[j + 1]
+                if yt != -100:
+                    offs.append(j)
+                    tgts.append(yt)
+            self.pred_meta.append((offs, tgts))
+            self.ntok.append(len(offs))
         self.lens = [len(ids) for ids, _ in self.rows]
         n, bs = len(self.rows), spec["batch_size"]
         rng = random.Random(spec["seed"])
         len_jitter = float(os.environ.get("SOUP_LEN_JITTER", "-1.0"))
+        shuffle_mode = os.environ.get("SOUP_SHUFFLE_MODE", "python")
         self.steps = []
-        for _ in range(spec["epochs"]):
-            perm = list(range(n))
-            rng.shuffle(perm)
+        for ep in range(spec["epochs"]):
+            if shuffle_mode == "torch":
+                g = torch.Generator().manual_seed((spec["seed"] + ep) % (2**63))
+                perm = torch.randperm(n, generator=g).tolist()
+            else:
+                perm = list(range(n))
+                rng.shuffle(perm)
             if len_jitter >= 0.0:
                 perm.sort(key=lambda i: self.lens[i] * (1.0 + rng.uniform(-len_jitter, len_jitter)))
                 ep_steps = [perm[k:k + bs] for k in range(0, n, bs)]
@@ -212,6 +312,11 @@ class JobRun:
     def priority(self):
         s = self.spec
         return (0 if s["tier"] == "fast" else 1, s["deadline"], s["arrival"])
+
+    def row_entry(self, slot: int, idx: int):
+        ids, lab = self.rows[idx]
+        p_off, p_tgt = self.pred_meta[idx]
+        return (slot, ids, lab, p_off, p_tgt)
 
     def export_migration(self) -> dict:
         return {
@@ -241,9 +346,13 @@ class Engine:
         self.fwd = Forward(base, ce_chunk=ce_chunk, grad_ckpt=grad_ckpt)
         self.mb_tokens, self.mb_pad = mb_tokens, mb_pad
         self.stats = {"iterations": 0, "tokens": 0, "steps": 0, "overflows": 0, "oom": 0, "busy_s": 0.0}
+        self.graph_runner = None
+        if (not grad_ckpt) and base.device.type == "cuda" and os.environ.get("SOUP_N1_GRAPH", "0") == "1":
+            from .cuda_graph import StaticGraphRunner
+            self.graph_runner = StaticGraphRunner(base, ce_chunk=ce_chunk)
 
     def _microbatches(self, rows):
-        """rows: [(slot, ids, labels)]. Bucketed by length before slicing, then sorted by slot per micro-batch."""
+        """rows: [(slot, ids, labels, ...)]. Bucketed by length before slicing, then sorted by slot per micro-batch."""
         bucketed = sorted(rows, key=lambda r: ((len(r[1]) - 1) // LEN_BUCKET_SIZE, r[0], len(r[1])))
         mbs, cur, real, L = [], [], 0, 0
         for r in bucketed:
@@ -261,36 +370,9 @@ class Engine:
             mbs.append(cur)
         return mbs
 
-    def iterate(self, jobs: list[JobRun]):
-        """One optimizer step for each job (or a retry at half the loss scale on overflow). -> per-job results."""
-        t0 = time.time()
-        rows, weight_of, ntok = [], {}, {}
-        for slot, j in enumerate(jobs):
-            if j.adapter is None:
-                s = j.spec
-                j.adapter = Adapter(s["r"], s["alpha"], s["targets"], s["lr"], s["seed"], self.base)
-            idx = sorted(j.steps[j.done_steps], key=lambda i: j.lens[i])
-            n = sum(j.ntok[i] for i in idx)
-            ntok[slot] = n
-            weight_of[slot] = j.adapter.loss_scale / n if n else 0.0
-            rows += [(slot, j.rows[i][0], j.rows[i][1]) for i in idx]
-        adapters = {slot: j.adapter for slot, j in enumerate(jobs)}
+    def _apply_step_updates(self, jobs: list[JobRun], ntok: dict[int, int], loss_sum: torch.Tensor,
+                            extra_found: list[bool] | None = None):
         dev = self.base.device
-        loss_sum = torch.zeros(len(jobs), dtype=torch.float32, device=dev)
-        while True:
-            try:
-                self._run_microbatches(rows, weight_of, adapters, loss_sum)
-                break
-            except torch.OutOfMemoryError:
-                for j in jobs:
-                    j.adapter.opt.zero_grad(set_to_none=True)
-                    j.adapter.uncast()
-                loss_sum.zero_()
-                torch.cuda.empty_cache()
-                self.stats["oom"] += 1
-                if self.mb_tokens <= 256:
-                    raise
-                self.mb_tokens, self.mb_pad = self.mb_tokens // 2, self.mb_pad // 2
         found = []
         for slot, j in enumerate(jobs):
             a = j.adapter
@@ -309,8 +391,11 @@ class Engine:
                 f += sum(float(~torch.isfinite(g).all()) for g in grads)
                 torch._foreach_mul_(grads, 1.0 / a.loss_scale)
             found.append(f)
-        found = torch.cat(found).cpu().tolist()
-        losses = loss_sum.cpu().tolist()
+        # Single consolidated GPU->CPU sync for both non-finite flags and step losses
+        sync_vec = torch.cat([torch.cat(found), loss_sum]).cpu().tolist()
+        n_jobs = len(jobs)
+        found_vals = sync_vec[:n_jobs]
+        losses = sync_vec[n_jobs:]
         results = []
         for slot, j in enumerate(jobs):
             a = j.adapter
@@ -322,7 +407,8 @@ class Engine:
                 self.stats["steps"] += 1
                 results.append((j, True))
                 continue
-            if found[slot] > 0:
+            ovf = found_vals[slot] > 0 or (extra_found is not None and extra_found[slot])
+            if ovf:
                 a.opt.zero_grad(set_to_none=True)
                 a.loss_scale = max(a.loss_scale / 2, 1.0)
                 a.clean_steps = 0
@@ -342,10 +428,118 @@ class Engine:
             j.last_loss = losses[slot] / ntok[slot]
             self.stats["steps"] += 1
             results.append((j, True))
+        return results
+
+    def iterate(self, jobs: list[JobRun]):
+        """One optimizer step for each job (or a retry at half the loss scale on overflow). -> per-job results."""
+        t0 = time.time()
+        rows, weight_of, ntok = [], {}, {}
+        for slot, j in enumerate(jobs):
+            if j.adapter is None:
+                s = j.spec
+                j.adapter = Adapter(s["r"], s["alpha"], s["targets"], s["lr"], s["seed"], self.base)
+            idx = sorted(j.steps[j.done_steps], key=lambda i: j.lens[i])
+            n = sum(j.ntok[i] for i in idx)
+            ntok[slot] = n
+            weight_of[slot] = j.adapter.loss_scale / n if n else 0.0
+            rows += [j.row_entry(slot, i) for i in idx]
+        adapters = {slot: j.adapter for slot, j in enumerate(jobs)}
+        dev = self.base.device
+        loss_sum = torch.zeros(len(jobs), dtype=torch.float32, device=dev)
+        ran_graph = False
+        if len(jobs) == 1 and self.graph_runner is not None and ntok[0] > 0:
+            raw_loss = self.graph_runner.run_step(jobs[0], rows, weight_of[0])
+            if raw_loss is not None:
+                loss_sum[0] = raw_loss
+                ran_graph = True
+        if not ran_graph:
+            while True:
+                try:
+                    self._run_microbatches(rows, weight_of, adapters, loss_sum)
+                    break
+                except torch.OutOfMemoryError:
+                    for j in jobs:
+                        j.adapter.opt.zero_grad(set_to_none=True)
+                        j.adapter.uncast()
+                    loss_sum.zero_()
+                    torch.cuda.empty_cache()
+                    self.stats["oom"] += 1
+                    if self.mb_tokens <= 256:
+                        raise
+                    self.mb_tokens, self.mb_pad = self.mb_tokens // 2, self.mb_pad // 2
+        results = self._apply_step_updates(jobs, ntok, loss_sum)
         self.stats["iterations"] += 1
         self.stats["tokens"] += sum(len(r[1]) for r in rows)
         self.stats["busy_s"] += time.time() - t0
         return results
+
+    def prepare_split_step(self, job: JobRun):
+        """Partition one job's next step across 2 GPUs balanced by sequence length."""
+        if job.adapter is None:
+            s = job.spec
+            job.adapter = Adapter(s["r"], s["alpha"], s["targets"], s["lr"], s["seed"], self.base)
+        idx = sorted(job.steps[job.done_steps], key=lambda i: -job.lens[i])
+        idx_local, idx_remote = [], []
+        tok_l = tok_r = 0
+        for i in idx:
+            if tok_l <= tok_r:
+                idx_local.append(i)
+                tok_l += job.lens[i]
+            else:
+                idx_remote.append(i)
+                tok_r += job.lens[i]
+        idx_local.sort(key=lambda i: job.lens[i])
+        idx_remote.sort(key=lambda i: job.lens[i])
+        total_ntok = sum(job.ntok[i] for i in idx)
+        weight = job.adapter.loss_scale / total_ntok if total_ntok else 0.0
+        local_rows = [job.row_entry(0, i) for i in idx_local]
+        remote_rows = [(0, job.rows[i][0], job.rows[i][1], job.pred_meta[i][0], job.pred_meta[i][1]) for i in idx_remote]
+        return local_rows, remote_rows, total_ntok, weight, job.adapter.export_split_weights()
+
+    def run_local_split_half(self, job: JobRun, local_rows, weight: float) -> float:
+        dev = self.base.device
+        loss_sum = torch.zeros(1, dtype=torch.float32, device=dev)
+        if local_rows:
+            self._run_microbatches(local_rows, {0: weight}, {0: job.adapter}, loss_sum)
+        return float(loss_sum.item())
+
+    def compute_split_grads(self, spec: dict, remote_rows, weights_half: dict, weight: float):
+        """Helper-GPU side of a 2-GPU split step: compute fp32 gradients for remote_rows only."""
+        dev = self.base.device
+        helper = _SplitHelperAdapter(spec, weights_half, self.base)
+        loss_sum = torch.zeros(1, dtype=torch.float32, device=dev)
+        if remote_rows:
+            self._run_microbatches(remote_rows, {0: weight}, {0: helper}, loss_sum)
+        grads_cpu = {"A": {}, "B": {}}
+        ovf = False
+        scale = helper.scale
+        with torch.no_grad():
+            for t in TARGETS:
+                if t not in helper.targets:
+                    continue
+                ag = helper.A_slabs[t].grad
+                bg = helper.B_slabs[t].grad
+                if ag is not None:
+                    if not torch.isfinite(ag).all():
+                        ovf = True
+                    grads_cpu["A"][t] = ag.detach().float().cpu().contiguous()
+                if bg is not None:
+                    if not torch.isfinite(bg).all():
+                        ovf = True
+                    grads_cpu["B"][t] = (bg.detach().float() * scale).cpu().contiguous()
+        return grads_cpu, float(loss_sum.item()), ovf
+
+    def finish_split_step(self, job: JobRun, total_ntok: int, local_loss: float, remote_res: tuple, step_tokens: int):
+        """Primary-GPU side: merge helper grads and execute the single exact AdamW step."""
+        t0 = time.time()
+        remote_grads, remote_loss, remote_ovf = remote_res
+        job.adapter.add_split_grads(remote_grads)
+        loss_sum = torch.tensor([local_loss + remote_loss], dtype=torch.float32, device=self.base.device)
+        res = self._apply_step_updates([job], {0: total_ntok}, loss_sum, extra_found=[remote_ovf])
+        self.stats["iterations"] += 1
+        self.stats["tokens"] += step_tokens
+        self.stats["busy_s"] += time.time() - t0
+        return res
 
     def _run_microbatches(self, rows, weight_of, adapters, loss_sum):
         dev = self.base.device
