@@ -479,15 +479,44 @@ def _probe_v18_cg_diag(base: Base, out: dict, synth_job):
 
         for mode_name, do_warmup, use_graph, own_pool, extra_sync in (
             ("proxy_no_graph", False, False, False, False),
-            ("cg_single_own_pool", False, True, True, False),
-            ("cg_single_shared_pool", False, True, False, False),
-            ("cg_warmup_shared_pool", True, True, False, False),
-            ("cg_warmup_sync_h2d", True, True, False, True),
+            ("cg_math_sdpa", True, True, False, False),
+            ("cg_chunked_ce", True, True, False, False),
+            ("cg_math_chunked_ce", True, True, False, False),
+            ("cg_xformers_attn", True, True, False, False),
         ):
             try:
                 os.environ["SOUP_N1_GRAPH"] = "1"
+                os.environ["SOUP_CG_CE"] = "pytorch" if "chunked_ce" in mode_name else "vocab"
                 e_cg = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
                 gr = e_cg.graph_runner
+                if "math" in mode_name or "xformers" in mode_name:
+                    orig_hidden = gr._static_hidden
+                    if "math" in mode_name:
+                        from torch.nn.attention import SDPBackend, sdpa_kernel
+                        def _math_hidden(*args, _orig=orig_hidden):
+                            with sdpa_kernel(SDPBackend.MATH):
+                                return _orig(*args)
+                        gr._static_hidden = _math_hidden
+                    elif "xformers" in mode_name:
+                        from service.triton_kernels import has_xformers
+                        if has_xformers():
+                            import xformers.ops as xops
+                            orig_sdpa = torch.nn.functional.scaled_dot_product_attention
+                            def _xf_hidden(ids_buf, cos_buf, sin_buf, B_arg, L_arg):
+                                # Temporarily use xformers MEA during capture/trace
+                                def _xf_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
+                                    qb = q.transpose(1, 2).contiguous()
+                                    kb = k.transpose(1, 2).contiguous()
+                                    vb = v.transpose(1, 2).contiguous()
+                                    return xops.memory_efficient_attention(
+                                        qb, kb, vb, attn_bias=xops.LowerTriangularMask() if is_causal else None
+                                    ).transpose(1, 2)
+                                torch.nn.functional.scaled_dot_product_attention = _xf_sdpa
+                                try:
+                                    return orig_hidden(ids_buf, cos_buf, sin_buf, B_arg, L_arg)
+                                finally:
+                                    torch.nn.functional.scaled_dot_product_attention = orig_sdpa
+                            gr._static_hidden = _xf_hidden
                 if not use_graph:
                     # Monkeypatch run_step to execute static fwd_bwd eagerly without CUDA graph
                     def _eager_static(job, rows, weight):
@@ -587,3 +616,7 @@ def sec_v18_probes(base: Base, out: dict, synth_job, kit: str | None = None):
 def sec_v18_cg_shm(base: Base, out: dict, synth_job):
     _probe_v18_cg_diag(base, out, synth_job)
     _probe_v18_shm_split(base, out, synth_job)
+
+
+def sec_v18_cg_diag(base: Base, out: dict, synth_job):
+    _probe_v18_cg_diag(base, out, synth_job)
