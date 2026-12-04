@@ -359,7 +359,7 @@ class Engine:
         self.mb_tokens, self.mb_pad = mb_tokens, mb_pad
         self.stats = {"iterations": 0, "tokens": 0, "steps": 0, "overflows": 0, "oom": 0, "busy_s": 0.0}
         self.graph_runner = None
-        if (not grad_ckpt) and base.device.type == "cuda" and os.environ.get("SOUP_N1_GRAPH", "1") == "1":
+        if (not grad_ckpt) and base.device.type == "cuda" and os.environ.get("SOUP_N1_GRAPH", "0") == "1":
             from .cuda_graph import StaticGraphRunner
             self.graph_runner = StaticGraphRunner(base, ce_chunk=ce_chunk)
 
@@ -389,7 +389,7 @@ class Engine:
         use_fused = (
             _HAS_TRITON
             and dev.type == "cuda"
-            and os.environ.get("SOUP_FUSED_ADAMW", "1") != "0"
+            and os.environ.get("SOUP_FUSED_ADAMW", "0") == "1"
         )
         if use_fused:
             inf_buf = torch.zeros(n_jobs, dtype=torch.int32, device=dev)

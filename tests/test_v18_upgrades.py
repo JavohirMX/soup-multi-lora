@@ -61,7 +61,8 @@ def test_fused_add_rms_norm_parity():
     assert torch.allclose(d.grad, dr.grad, atol=1e-5)
 
 
-def test_shm_split_step_matches_single_gpu(cpu_env):
+def test_shm_split_step_matches_single_gpu(cpu_env, monkeypatch):
+    monkeypatch.setenv("SOUP_IPC_SHM", "1")
     _, _, base, fmt = cpu_env
     rows = [{"instruction": t, "output": f"Reply {k}: {t.lower()}"} for k, t in enumerate(TEXT)]
     spec = {

@@ -210,7 +210,7 @@ def _probe_v18_kernels_e2e(base: Base, out: dict, synth_job):
     }
     print("v18_rms_parity", rms_parity, flush=True)
 
-    # 2. Compare E2E tiny_n8 and steady_n2 across old-style flags vs full v18 flags
+    # 2. Isolated step-by-step ablation across tiny_n8 and steady_n2
     res = {"rms_parity": rms_parity, "regimes": []}
     for label, make_jobs, iters in (
         ("tiny_n8", lambda: [synth_job(f"t{i}", 64, 1 if i % 2 == 0 else 2, 60, 256, r=8 if i % 2 else 16,
@@ -219,8 +219,11 @@ def _probe_v18_kernels_e2e(base: Base, out: dict, synth_job):
                                for i in range(2)], 4),
     ):
         for tag, env_set in (
-            ("v12_like", {"SOUP_FUSED_RMS": "0", "SOUP_FUSED_ADAMW": "0", "SOUP_CE_MODE": "vocab", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
-            ("v18_full", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_VARLEN_BACKEND": "auto", "SOUP_N1_GRAPH": "0"}),
+            ("0_v12_like", {"SOUP_FUSED_RMS": "0", "SOUP_FUSED_ADAMW": "0", "SOUP_CE_MODE": "vocab", "SOUP_CE_FULL_MAX": "0", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
+            ("1_plus_rms", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "0", "SOUP_CE_MODE": "vocab", "SOUP_CE_FULL_MAX": "0", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
+            ("2_plus_adamw", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "vocab", "SOUP_CE_FULL_MAX": "0", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
+            ("3_plus_adapce", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_CE_FULL_MAX": "512", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
+            ("4_plus_njt", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_CE_FULL_MAX": "512", "SOUP_VARLEN_BACKEND": "njt", "SOUP_N1_GRAPH": "0"}),
         ):
             prev = {k: os.environ.get(k) for k in env_set}
             os.environ.update(env_set)
@@ -266,6 +269,7 @@ def _probe_v18_cudagraph(base: Base, out: dict, synth_job):
     prev_fa = os.environ.get("SOUP_FUSED_ADAMW")
     try:
         os.environ["SOUP_CE_MODE"] = "adaptive"
+        os.environ["SOUP_CE_FULL_MAX"] = "512"
         os.environ["SOUP_CG_CE"] = "adaptive"
         os.environ["SOUP_FUSED_ADAMW"] = "1"
         cases = [
@@ -352,6 +356,8 @@ def _probe_v18_shm_split(base: Base, out: dict, synth_job):
     if torch.cuda.device_count() < 2:
         out["v18_shm_split"] = {"skipped": "needs 2 GPUs"}
         return
+    prev_shm = os.environ.get("SOUP_IPC_SHM")
+    os.environ["SOUP_IPC_SHM"] = "1"
     res = []
     ctx = mp.get_context("spawn")
     req_q, resp_q = ctx.Queue(), ctx.Queue()
@@ -377,40 +383,47 @@ def _probe_v18_shm_split(base: Base, out: dict, synth_job):
             _sync()
             single_ms = (time.perf_counter() - t0) / 5 * 1000
 
-            def run_split_once(jr):
-                tok = jr.next_step_tokens()
-                lr, rr, ntok, wt, wh = e0.prepare_split_step(jr, shm_pool=shm_pool, owner_idx=0)
-                spec_mini = {"r": jr.spec["r"], "alpha": jr.spec["alpha"], "targets": jr.spec["targets"]}
-                req_q.put((spec_mini, rr, wh, wt))
-                loc_l = e0.run_local_split_half(jr, lr, wt)
-                rem_res = resp_q.get(timeout=60)
-                e0.finish_split_step(jr, ntok, loc_l, rem_res, tok, shm_pool=shm_pool)
+            for mode_name, pool_arg in (("queue", None), ("shm", shm_pool)):
+                jr_m = copy.deepcopy(j_single) if mode_name == "queue" else j_split
+                def run_split_once(jr, _pool=pool_arg):
+                    tok = jr.next_step_tokens()
+                    lr, rr, ntok, wt, wh = e0.prepare_split_step(jr, shm_pool=_pool, owner_idx=0)
+                    spec_mini = {"r": jr.spec["r"], "alpha": jr.spec["alpha"], "targets": jr.spec["targets"]}
+                    req_q.put((spec_mini, rr, wh, wt))
+                    loc_l = e0.run_local_split_half(jr, lr, wt)
+                    rem_res = resp_q.get(timeout=60)
+                    e0.finish_split_step(jr, ntok, loc_l, rem_res, tok, shm_pool=_pool)
 
-            for _ in range(2):
-                run_split_once(j_split)
-            _sync()
-            t0 = time.perf_counter()
-            for _ in range(5):
-                run_split_once(j_split)
-            _sync()
-            split_ms = (time.perf_counter() - t0) / 5 * 1000
+                for _ in range(2):
+                    run_split_once(jr_m)
+                _sync()
+                t0 = time.perf_counter()
+                for _ in range(5):
+                    run_split_once(jr_m)
+                _sync()
+                split_ms = (time.perf_counter() - t0) / 5 * 1000
 
-            p0 = torch.cat([p.detach().flatten() for p in j_single.adapter.params])
-            p1 = torch.cat([p.detach().flatten() for p in j_split.adapter.params])
-            rec = {
-                "regime": label,
-                "shm_enabled": shm_pool.enabled,
-                "single_ms": round(single_ms, 1),
-                "split_ms": round(split_ms, 1),
-                "speedup": round(single_ms / split_ms, 2),
-                "param_rel_diff": round(float((p0 - p1).norm() / (p0.norm() + 1e-12)), 6),
-                "loss_diff": round(abs(j_single.last_loss - j_split.last_loss), 5),
-            }
-            print("v18_shm_split", rec, flush=True)
-            res.append(rec)
+                p0 = torch.cat([p.detach().flatten() for p in j_single.adapter.params])
+                p1 = torch.cat([p.detach().flatten() for p in jr_m.adapter.params])
+                rec = {
+                    "regime": label,
+                    "ipc_mode": mode_name,
+                    "shm_enabled": shm_pool.enabled,
+                    "single_ms": round(single_ms, 1),
+                    "split_ms": round(split_ms, 1),
+                    "speedup": round(single_ms / split_ms, 2),
+                    "param_rel_diff": round(float((p0 - p1).norm() / (p0.norm() + 1e-12)), 6),
+                    "loss_diff": round(abs(j_single.last_loss - jr_m.last_loss), 5),
+                }
+                print("v18_shm_split", rec, flush=True)
+                res.append(rec)
     except Exception:
         res.append({"error": traceback.format_exc()[-1200:]})
     finally:
+        if prev_shm is None:
+            os.environ.pop("SOUP_IPC_SHM", None)
+        else:
+            os.environ["SOUP_IPC_SHM"] = prev_shm
         try:
             req_q.put(None)
         except Exception:

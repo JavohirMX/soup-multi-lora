@@ -292,8 +292,8 @@ class Batch:
         self.slot_of_pred = slot_of_pred
         self.varlen_plan = None
         self.varlen_backend = None
-        vb = os.environ.get("SOUP_VARLEN_BACKEND", "auto")
-        if os.environ.get("SOUP_VARLEN_ATTN", "0") == "1" and vb == "auto":
+        vb = os.environ.get("SOUP_VARLEN_BACKEND", "off")
+        if os.environ.get("SOUP_VARLEN_ATTN", "0") == "1" and vb == "off":
             vb = "triton"
         min_pad = float(os.environ.get("SOUP_VARLEN_MIN_PAD", "1.05"))
         if dev.type == "cuda" and self.B > 1 and vb != "off" and self.pad_ratio >= min_pad:
@@ -301,7 +301,7 @@ class Batch:
                 vb = "xformers" if has_xformers() else "njt"
             self.varlen_backend = vb
             if vb == "triton" and _TRITON_AVAIL:
-                self.varlen_plan = make_varlen_tile_plan(self.cu_seqlens, block_m=64, block_n=32)
+                self.varlen_plan = make_varlen_tile_plan(self.cu_seqlens, block_m=32, block_n=32)
 
         use_sgmv = _TRITON_AVAIL and dev.type == "cuda" and os.environ.get("SOUP_SGMV", "1") != "0"
         self.target_segs: dict[str, list[tuple[int, int, object]]] = {}
@@ -724,7 +724,7 @@ class Forward:
                 o = F.scaled_dot_product_attention(pad(q), pad(k), pad(v), is_causal=True, enable_gqa=m.use_gqa)
                 o = o.transpose(1, 2).reshape(BL, m.q_dim).index_select(0, bt.flat)
         o_delta = self._lin(o, li, "o_proj", bt, P["o_proj"])
-        if os.environ.get("SOUP_FUSED_RMS", "1") != "0" and _TRITON_AVAIL and h.is_cuda and h.dtype == torch.float16:
+        if os.environ.get("SOUP_FUSED_RMS", "0") == "1" and _TRITON_AVAIL and h.is_cuda and h.dtype == torch.float16:
             x, h = fused_add_rms_norm(h, o_delta, P["post_norm"], m.eps)
         else:
             h = h + o_delta
@@ -747,11 +747,11 @@ class Forward:
     def token_losses(self, bt: Batch):
         """Per answer-token loss (fp32), aligned with bt.pred / bt.tgt / bt.wts."""
         h = self.hidden(bt).index_select(0, bt.pred)
-        ce_mode = os.environ.get("SOUP_CE_MODE", "adaptive")
+        ce_mode = os.environ.get("SOUP_CE_MODE", "vocab")
         if _HAS_TRITON and h.is_cuda and h.dtype == torch.float16 and ce_mode != "pytorch" and os.environ.get("SOUP_TRITON_CE", "1") != "0":
             n = h.shape[0]
-            ce_full_max = int(os.environ.get("SOUP_CE_FULL_MAX", "512"))
-            if ce_mode == "adaptive" and n <= ce_full_max:
+            ce_full_max = int(os.environ.get("SOUP_CE_FULL_MAX", "0"))
+            if ce_mode == "adaptive" and ce_full_max > 0 and n <= ce_full_max:
                 return TritonChunkedCE.apply(h, self.m.lm_head, bt.tgt, max(n, 1))
             if ce_mode in ("vocab", "adaptive"):
                 v_chunk = int(os.environ.get("SOUP_V_CHUNK", "8192"))

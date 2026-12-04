@@ -38,7 +38,7 @@ def has_xformers() -> bool:
 
 def make_varlen_tile_plan(
     cu_seqlens: torch.Tensor,
-    block_m: int = 64,
+    block_m: int = 32,
     block_n: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build compact per-tile (seq_start, seq_end, local_offset) plans for varlen FlashAttention.
@@ -699,7 +699,7 @@ class VarlenFlashAttention(torch.autograd.Function):
             sm_scale,
             GQA_GROUP=gqa_group,
             HEAD_DIM=D,
-            BLOCK_M=64,
+            BLOCK_M=32,
             BLOCK_N=32,
             num_warps=4,
             num_stages=1,
@@ -743,7 +743,7 @@ class VarlenFlashAttention(torch.autograd.Function):
             ctx.sm_scale,
             GQA_GROUP=ctx.gqa_group,
             HEAD_DIM=D,
-            BLOCK_M=64,
+            BLOCK_M=32,
             BLOCK_N=32,
             num_warps=4,
             num_stages=1,
@@ -761,7 +761,7 @@ class VarlenFlashAttention(torch.autograd.Function):
             ctx.sm_scale,
             GQA_GROUP=ctx.gqa_group,
             HEAD_DIM=D,
-            BLOCK_M=64,
+            BLOCK_M=32,
             BLOCK_N=32,
             num_warps=4,
             num_stages=1,
@@ -831,7 +831,7 @@ def cutlass_varlen_attn(
 
     if _HAS_TRITON:
         if varlen_plan is None:
-            varlen_plan = make_varlen_tile_plan(cu_seqlens, block_m=64, block_n=32)
+            varlen_plan = make_varlen_tile_plan(cu_seqlens, block_m=32, block_n=32)
         q_s, q_e, q_m0, kv_s, kv_e, kv_n0 = varlen_plan
         return VarlenFlashAttention.apply(q, k, v, q_s, q_e, q_m0, kv_s, kv_e, kv_n0)
 
@@ -1025,8 +1025,8 @@ def fused_clip_and_adamw(adapter, norm_sq_buf: torch.Tensor, max_norm: float = 1
     opt_state = adapter.opt.state
     block = 1024
     for p in adapter.params:
-        st = opt_state.get(p)
-        if not st:
+        st = opt_state.setdefault(p, {})
+        if "step" not in st:
             st["step"] = torch.tensor(0.0, dtype=torch.float32)
             st["exp_avg"] = torch.zeros_like(p)
             st["exp_avg_sq"] = torch.zeros_like(p)

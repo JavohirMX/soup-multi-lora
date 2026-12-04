@@ -7,6 +7,7 @@
 import argparse
 import json
 import os
+import sys
 
 REPO = "https://github.com/JavohirMX/soup-multi-lora.git"
 
@@ -544,6 +545,116 @@ print(json.dumps(summary, indent=1), flush=True)
 '''
 
 
+V18_P2_PRESETS = {
+    "2a": {
+        "SOUP_IPC_SHM": "1",
+        "SOUP_ELASTIC_SPLIT": "1",
+        "SOUP_SPLIT_MIN_TOKENS": "1024",
+        "SOUP_PREEMPT_EVICT": "1",
+        "SOUP_REQUEUE_UNSTARTED": "1",
+        "SOUP_MULTI_STEAL": "1",
+        "SOUP_STRANDED_SPLIT": "1",
+        "SOUP_STEAL_COOLDOWN_S": "0.15",
+        "SOUP_VARLEN_BACKEND": "off",
+        "SOUP_CE_MODE": "vocab",
+        "SOUP_CE_FULL_MAX": "0",
+        "SOUP_FUSED_RMS": "0",
+        "SOUP_FUSED_ADAMW": "0",
+        "SOUP_N1_GRAPH": "0",
+        "SOUP_SHUFFLE_MODE": "torch",
+    },
+    "2b": {
+        "SOUP_IPC_SHM": "1",
+        "SOUP_ELASTIC_SPLIT": "1",
+        "SOUP_SPLIT_MIN_TOKENS": "1024",
+        "SOUP_PREEMPT_EVICT": "1",
+        "SOUP_REQUEUE_UNSTARTED": "1",
+        "SOUP_MULTI_STEAL": "1",
+        "SOUP_STRANDED_SPLIT": "1",
+        "SOUP_STEAL_COOLDOWN_S": "0.15",
+        "SOUP_VARLEN_BACKEND": "njt",
+        "SOUP_CE_MODE": "adaptive",
+        "SOUP_CE_FULL_MAX": "512",
+        "SOUP_V_CHUNK": "8192",
+        "SOUP_FUSED_RMS": "1",
+        "SOUP_FUSED_ADAMW": "1",
+        "SOUP_N1_GRAPH": "0",
+        "SOUP_SHUFFLE_MODE": "torch",
+    },
+    "2c": {
+        "SOUP_IPC_SHM": "1",
+        "SOUP_ELASTIC_SPLIT": "1",
+        "SOUP_SPLIT_MIN_TOKENS": "1024",
+        "SOUP_PREEMPT_EVICT": "1",
+        "SOUP_REQUEUE_UNSTARTED": "1",
+        "SOUP_MULTI_STEAL": "1",
+        "SOUP_STRANDED_SPLIT": "1",
+        "SOUP_STEAL_COOLDOWN_S": "0.15",
+        "SOUP_VARLEN_BACKEND": "njt",
+        "SOUP_CE_MODE": "adaptive",
+        "SOUP_CE_FULL_MAX": "512",
+        "SOUP_V_CHUNK": "8192",
+        "SOUP_FUSED_RMS": "1",
+        "SOUP_FUSED_ADAMW": "1",
+        "SOUP_N1_GRAPH": "1",
+        "SOUP_N1_BUCKETS": "64,128,192,256",
+        "SOUP_CG_MAX_B": "2",
+        "SOUP_SHUFFLE_MODE": "torch",
+    },
+}
+
+
+def _v18_p2_code(ablation: str, scenarios: str) -> str:
+    preset_json = json.dumps(V18_P2_PRESETS[ablation], indent=1)
+    return f"""
+import json, os, signal, subprocess, time, urllib.request
+
+preset = {preset_json}
+for k, v in preset.items():
+    os.environ.setdefault(k, v)
+active = {{k: os.environ[k] for k in sorted(os.environ) if k.startswith("SOUP_")}}
+print("ABLATION {ablation} SOUP_* ENV:", json.dumps(active, indent=1), flush=True)
+
+OUT = "/kaggle/working/stand-out"
+os.makedirs(OUT, exist_ok=True)
+svc = subprocess.Popen("cd /kaggle/working/solution && exec bash run.sh > /kaggle/working/stand-out/solution.log 2>&1",
+                       shell=True, start_new_session=True)
+t0 = time.time()
+while True:
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+        break
+    except Exception:
+        time.sleep(2)
+        assert time.time() - t0 < 300 and svc.poll() is None, open(OUT + "/solution.log").read()[-4000:]
+ready_s = round(time.time() - t0, 1)
+print(f"ready after {{ready_s}}s", flush=True)
+try:
+    subprocess.run(f"cd {{KIT}} && python stand_drive.py --reference reference.json --out {{OUT}}/drive --scenarios {scenarios}",
+                   shell=True, check=True)
+finally:
+    os.killpg(svc.pid, signal.SIGTERM)
+    time.sleep(8)
+subprocess.run(f"cd {{KIT}} && python stand_quality.py --drive {{OUT}}/drive --reference reference.json || true", shell=True)
+subprocess.run(f"rm -rf {{OUT}}/drive/adapters", shell=True)
+d = json.load(open(f"{{OUT}}/drive/drive.json"))
+q = json.load(open(f"{{OUT}}/drive/quality.json"))
+summary = {{
+    "ablation": {ablation!r},
+    "scenarios_run": {scenarios!r},
+    "active_env": active,
+    "ready_s": ready_s,
+    "scenarios": {{k: v["metrics"] for k, v in d["scenarios"].items()}},
+    "quality_by_scenario": q.get("by_scenario"),
+    "quality_pass": q.get("pass"),
+    "counters": d.get("stats", {{}}).get("counters"),
+    "workers": d.get("stats", {{}}).get("workers"),
+}}
+json.dump(summary, open("/kaggle/working/v18_summary.json", "w"), indent=1)
+print(json.dumps(summary, indent=1), flush=True)
+"""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
@@ -567,6 +678,11 @@ def main():
                     help="dev only: run v15 static CG + 2-GPU split probes, then full 4-scenario stand on winners")
     ap.add_argument("--v18", action="store_true",
                     help="dev only: run v18 T4 kernel/varlen/graph/SHM-split probes + steady/tiny/hetero stand")
+    ap.add_argument("--v18-p1", action="store_true",
+                    help="dev only: Phase 1 isolated T4 microbenchmarks ONLY (bench.py --sections v18, no stand)")
+    ap.add_argument("--v18-p2", action="store_true",
+                    help="dev only: Phase 2 isolated ablation stand run (--ablation 2a|2b|2c)")
+    ap.add_argument("--ablation", choices=["2a", "2b", "2c"], default="2a")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -782,6 +898,37 @@ display(Markdown(open("/kaggle/working/stand-out/score.md").read()))
 import json
 print("SCORE:", json.load(open("/kaggle/working/stand-out/drive/score.json")))
 """),
+        ]
+    elif a.v18_p1:
+        cells += [
+            md("""
+# `dev-v18` Phase 1: Isolated T4 Microbenchmarks Only
+
+Benchmarks `xformers` / `njt` / `triton` Varlen Attention vs padded SDPA, Adaptive CE (`n=64..2048`), Isolated Kernel Ladder (`0_v12_like` -> `4_plus_njt`), Fixed `StaticGraphRunner`, and `SplitShmPool` vs `Queue` 2-GPU Split-Step (`~4 min`, no stand).
+"""),
+            code("""
+import importlib.metadata as m
+pkgs = [p for p in ("torch", "triton", "transformers", "peft", "numpy", "scipy")]
+with open("/tmp/soup-constraints.txt", "w") as f:
+    for p in pkgs:
+        try:
+            f.write(f"{p}=={m.version(p)}\\n")
+        except m.PackageNotFoundError:
+            pass
+!pip install -q --only-binary=:all: xformers mslk --index-url https://download.pytorch.org/whl/cu130 -c /tmp/soup-constraints.txt || true
+!cd /kaggle/working/src && python tools/bench.py --sections v18 --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log
+!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=1)[:24000])"
+"""),
+        ]
+    elif a.v18_p2:
+        p2_scen = a.scenarios if "--scenarios" in sys.argv else "steady,tiny,hetero"
+        cells += [
+            md(f"""
+# `dev-v18` Phase 2 Ablation `{a.ablation}`
+
+Runs isolated ablation `{a.ablation}` on `{p2_scen}` + `stand_quality.py`.
+"""),
+            code(_v18_p2_code(a.ablation, p2_scen)),
         ]
     elif a.v18:
         cells += [

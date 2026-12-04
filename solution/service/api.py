@@ -267,21 +267,22 @@ class Service:
         # 2b. Validate active elastic helpers
         for h, prim in list(self.helper_for.items()):
             prim_active = fast_cnt[prim] + batch_cnt[prim]
-            can_keep = prim_active == 1 or (prim_active >= 2 and stealable[prim] == 0)
+            can_keep = prim_active == 1 or (C.STRANDED_SPLIT and prim_active >= 2 and stealable[prim] == 0)
             if (fast_cnt[h] + batch_cnt[h] > 0 or not can_keep
                     or splittable[prim] == 0 or h not in self.ready or prim not in self.ready):
                 self._revoke_helper_locked(h)
 
         # 3. Pre-emptive fast-eviction + idle-GPU work-stealing + elastic 2-GPU step splitting
         if len(ready_list) > 1 and time.time() - self.steal_inflight > C.STEAL_COOLDOWN_S:
-            # 3a. Evict batch jobs stranded behind a fast job: return unstarted jobs to pending_batch first
+            # 3a. Evict batch jobs stranded behind a fast job
             if C.PREEMPT_EVICT:
-                unstarted_paused = [w for w in ready_list if fast_cnt[w] >= 1 and unstarted_batch[w] >= 1]
-                if unstarted_paused:
-                    src = max(unstarted_paused, key=lambda w: (unstarted_batch[w], batch_tok[w]))
-                    self.steal_inflight = time.time()
-                    self.inboxes[src].put(("evict_unstarted", None))
-                    return
+                if C.REQUEUE_UNSTARTED:
+                    unstarted_paused = [w for w in ready_list if fast_cnt[w] >= 1 and unstarted_batch[w] >= 1]
+                    if unstarted_paused:
+                        src = max(unstarted_paused, key=lambda w: (unstarted_batch[w], batch_tok[w]))
+                        self.steal_inflight = time.time()
+                        self.inboxes[src].put(("evict_unstarted", None))
+                        return
                 fast_paused = [w for w in ready_list if fast_cnt[w] >= 1 and stealable[w] >= 1]
                 receivers = [w for w in ready_list if fast_cnt[w] == 0 and batch_step_tok[w] < C.DISPATCH_CAP
                              and batch_cnt[w] < 28]
@@ -290,7 +291,8 @@ class Service:
                     dst = min(receivers, key=lambda w: (batch_cnt[w] > 0, batch_step_tok[w], batch_tok[w]))
                     self._revoke_helper_locked(dst)
                     self.steal_inflight = time.time()
-                    self.inboxes[src].put(("steal", {"to": dst, "count": min(4, max(1, stealable[src]))}))
+                    cnt = min(4, max(1, stealable[src])) if C.MULTI_STEAL else 1
+                    self.inboxes[src].put(("steal", {"to": dst, "count": cnt} if cnt > 1 else dst))
                     return
 
             # 3b. Idle-GPU steal or elastic step-splitting when pending queues are empty
@@ -303,15 +305,16 @@ class Service:
                         dst = idle[0]
                         self._revoke_helper_locked(dst)
                         self.steal_inflight = time.time()
-                        take = min(4, max(1, stealable[src] // 2))
-                        self.inboxes[src].put(("steal", {"to": dst, "count": take}))
+                        take = min(4, max(1, stealable[src] // 2)) if C.MULTI_STEAL else 1
+                        self.inboxes[src].put(("steal", {"to": dst, "count": take} if take > 1 else dst))
                     elif C.ELASTIC_SPLIT:
                         dst = idle[0]
                         if dst not in self.helper_for:
                             split_cands = [
                                 w for w in ready_list
                                 if w != dst
-                                and (fast_cnt[w] + batch_cnt[w] == 1 or (fast_cnt[w] + batch_cnt[w] >= 2 and stealable[w] == 0))
+                                and (fast_cnt[w] + batch_cnt[w] == 1
+                                     or (C.STRANDED_SPLIT and fast_cnt[w] + batch_cnt[w] >= 2 and stealable[w] == 0))
                                 and splittable[w] >= 1 and w not in self.helper_for.values()
                             ]
                             if split_cands:
