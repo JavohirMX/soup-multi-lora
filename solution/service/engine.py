@@ -14,6 +14,7 @@ import time
 import torch
 
 from .model import TARGETS, Base, Batch, Forward
+from .triton_kernels import _HAS_TRITON, fused_clip_and_adamw, fused_unscale_and_norm
 
 INIT_SCALE = float(os.environ.get("SOUP_INIT_SCALE", "4096.0"))
 GROWTH_INTERVAL = int(os.environ.get("SOUP_GROWTH_INTERVAL", "100"))
@@ -123,8 +124,8 @@ class Adapter:
             b_cpu = self.B_slabs[t].detach().float().cpu().contiguous()
             for li in range(self.n_layers):
                 p = f"base_model.model.model.layers.{li}.{mod}.{t}"
-                out[f"{p}.lora_A.weight"] = a_cpu[li].clone()
-                out[f"{p}.lora_B.weight"] = b_cpu[li].clone()
+                out[f"{p}.lora_A.weight"] = a_cpu[li]
+                out[f"{p}.lora_B.weight"] = b_cpu[li]
         return out
 
     def grads_for_export(self):
@@ -142,8 +143,13 @@ class Adapter:
                 out[f"{p}.lora_B.weight"] = bg[li]
         return out
 
-    def export_split_weights(self) -> dict:
+    def export_split_weights(self, on_device: bool = False) -> dict:
         """Lightweight half-precision weights for 2-GPU split-step helper."""
+        if on_device:
+            return {
+                "A": {t: w.detach().to(self.dtype) for t, w in self.A_slabs.items()},
+                "B": {t: (w.detach() * self.scale).to(self.dtype) for t, w in self.B_slabs.items()},
+            }
         return {
             "A": {t: w.detach().to(self.dtype).cpu().contiguous() for t, w in self.A_slabs.items()},
             "B": {t: (w.detach() * self.scale).to(self.dtype).cpu().contiguous() for t, w in self.B_slabs.items()},
@@ -230,8 +236,10 @@ class _SplitHelperAdapter:
         for t in TARGETS:
             if t not in self.targets:
                 continue
-            self.A_slabs[t] = weights_half["A"][t].to(device=self.device, dtype=torch.float32).requires_grad_()
-            self.B_slabs[t] = weights_half["B"][t].to(device=self.device, dtype=torch.float32).requires_grad_()
+            wa = weights_half["A"][t].to(device=self.device, dtype=torch.float32)
+            wb = weights_half["B"][t].to(device=self.device, dtype=torch.float32)
+            self.A_slabs[t] = (wa if wa.is_leaf else wa.clone()).requires_grad_()
+            self.B_slabs[t] = (wb if wb.is_leaf else wb.clone()).requires_grad_()
 
     def cast(self):
         self._half_A = {t: slab.to(self.dtype) for t, slab in self.A_slabs.items()}
@@ -351,7 +359,7 @@ class Engine:
         self.mb_tokens, self.mb_pad = mb_tokens, mb_pad
         self.stats = {"iterations": 0, "tokens": 0, "steps": 0, "overflows": 0, "oom": 0, "busy_s": 0.0}
         self.graph_runner = None
-        if (not grad_ckpt) and base.device.type == "cuda" and os.environ.get("SOUP_N1_GRAPH", "0") == "1":
+        if (not grad_ckpt) and base.device.type == "cuda" and os.environ.get("SOUP_N1_GRAPH", "1") == "1":
             from .cuda_graph import StaticGraphRunner
             self.graph_runner = StaticGraphRunner(base, ce_chunk=ce_chunk)
 
@@ -377,29 +385,50 @@ class Engine:
     def _apply_step_updates(self, jobs: list[JobRun], ntok: dict[int, int], loss_sum: torch.Tensor,
                             extra_found: list[bool] | None = None):
         dev = self.base.device
-        found = []
-        for slot, j in enumerate(jobs):
-            a = j.adapter
-            for p in a.params:
-                if p.grad is None:
-                    p.grad = torch.zeros_like(p)
-            f = torch.zeros(1, device=dev)
-            grads = [p.grad for p in a.params]
-            if ntok[slot] == 0:
-                found.append(f)  # no answer tokens: do not unscale / step (AdamW would still apply weight decay)
-                continue
-            if dev.type == "cuda":
-                torch._amp_foreach_non_finite_check_and_unscale_(grads, f, torch.full((1,), 1.0 / a.loss_scale,
-                                                                                      device=dev))
-            else:
-                f += sum(float(~torch.isfinite(g).all()) for g in grads)
-                torch._foreach_mul_(grads, 1.0 / a.loss_scale)
-            found.append(f)
-        # Single consolidated GPU->CPU sync for both non-finite flags and step losses
-        sync_vec = torch.cat([torch.cat(found), loss_sum]).cpu().tolist()
         n_jobs = len(jobs)
-        found_vals = sync_vec[:n_jobs]
-        losses = sync_vec[n_jobs:]
+        use_fused = (
+            _HAS_TRITON
+            and dev.type == "cuda"
+            and os.environ.get("SOUP_FUSED_ADAMW", "1") != "0"
+        )
+        if use_fused:
+            inf_buf = torch.zeros(n_jobs, dtype=torch.int32, device=dev)
+            norm_sq_buf = torch.zeros(n_jobs, dtype=torch.float32, device=dev)
+            for slot, j in enumerate(jobs):
+                if ntok[slot] == 0:
+                    continue
+                fused_unscale_and_norm(
+                    j.adapter,
+                    1.0 / j.adapter.loss_scale,
+                    inf_buf[slot:slot + 1],
+                    norm_sq_buf[slot:slot + 1],
+                )
+            sync_vec = torch.cat([inf_buf.float(), loss_sum]).cpu().tolist()
+            found_vals = sync_vec[:n_jobs]
+            losses = sync_vec[n_jobs:]
+        else:
+            found = []
+            for slot, j in enumerate(jobs):
+                a = j.adapter
+                for p in a.params:
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p)
+                f = torch.zeros(1, device=dev)
+                grads = [p.grad for p in a.params]
+                if ntok[slot] == 0:
+                    found.append(f)  # no answer tokens: do not unscale / step (AdamW would still apply weight decay)
+                    continue
+                if dev.type == "cuda":
+                    torch._amp_foreach_non_finite_check_and_unscale_(grads, f, torch.full((1,), 1.0 / a.loss_scale,
+                                                                                          device=dev))
+                else:
+                    f += sum(float(~torch.isfinite(g).all()) for g in grads)
+                    torch._foreach_mul_(grads, 1.0 / a.loss_scale)
+                found.append(f)
+            # Single consolidated GPU->CPU sync for both non-finite flags and step losses
+            sync_vec = torch.cat([torch.cat(found), loss_sum]).cpu().tolist()
+            found_vals = sync_vec[:n_jobs]
+            losses = sync_vec[n_jobs:]
         results = []
         for slot, j in enumerate(jobs):
             a = j.adapter
@@ -422,9 +451,12 @@ class Engine:
                     raise RuntimeError(f"persistent gradient overflow on job {j.id} at scale={a.loss_scale}")
                 results.append((j, False))
                 continue
-            torch.nn.utils.clip_grad_norm_(a.params, 1.0, foreach=dev.type == "cuda")
-            a.opt.step()
-            a.opt.zero_grad(set_to_none=True)
+            if use_fused:
+                fused_clip_and_adamw(a, norm_sq_buf[slot:slot + 1], max_norm=1.0)
+            else:
+                torch.nn.utils.clip_grad_norm_(a.params, 1.0, foreach=dev.type == "cuda")
+                a.opt.step()
+                a.opt.zero_grad(set_to_none=True)
             a.clean_steps += 1
             if a.loss_scale < INIT_SCALE and a.clean_steps >= GROWTH_INTERVAL:
                 a.loss_scale = min(a.loss_scale * 2, INIT_SCALE)
@@ -479,7 +511,7 @@ class Engine:
         self.stats["busy_s"] += time.time() - t0
         return results
 
-    def prepare_split_step(self, job: JobRun):
+    def prepare_split_step(self, job: JobRun, shm_pool=None, owner_idx: int = 0):
         """Partition one job's next step across 2 GPUs balanced by sequence length."""
         if job.adapter is None:
             s = job.spec
@@ -500,7 +532,11 @@ class Engine:
         weight = job.adapter.loss_scale / total_ntok if total_ntok else 0.0
         local_rows = [job.row_entry(0, i) for i in idx_local]
         remote_rows = [(0, job.rows[i][0], job.rows[i][1], job.pred_meta[i][0], job.pred_meta[i][1]) for i in idx_remote]
-        return local_rows, remote_rows, total_ntok, weight, job.adapter.export_split_weights()
+        if shm_pool is not None and shm_pool.enabled:
+            layout = shm_pool.pack_weights(owner_idx, job.adapter.export_split_weights(on_device=True))
+            if layout is not None:
+                return local_rows, remote_rows, total_ntok, weight, {"shm_layout": layout, "owner_idx": owner_idx}
+        return local_rows, remote_rows, total_ntok, weight, job.adapter.export_split_weights(on_device=False)
 
     def run_local_split_half(self, job: JobRun, local_rows, weight: float) -> float:
         dev = self.base.device
@@ -509,16 +545,38 @@ class Engine:
             self._run_microbatches(local_rows, {0: weight}, {0: job.adapter}, loss_sum)
         return float(loss_sum.item())
 
-    def compute_split_grads(self, spec: dict, remote_rows, weights_half: dict, weight: float):
+    def compute_split_grads(self, spec: dict, remote_rows, weights_half: dict, weight: float,
+                            shm_pool=None, reply_to: int | None = None):
         """Helper-GPU side of a 2-GPU split step: compute fp32 gradients for remote_rows only."""
         dev = self.base.device
+        if shm_pool is not None and isinstance(weights_half, dict) and "shm_layout" in weights_half:
+            weights_half = shm_pool.unpack_weights(weights_half["owner_idx"], weights_half["shm_layout"], dev)
         helper = _SplitHelperAdapter(spec, weights_half, self.base)
         loss_sum = torch.zeros(1, dtype=torch.float32, device=dev)
         if remote_rows:
             self._run_microbatches(remote_rows, {0: weight}, {0: helper}, loss_sum)
-        grads_cpu = {"A": {}, "B": {}}
         ovf = False
         scale = helper.scale
+        if shm_pool is not None and shm_pool.enabled and reply_to is not None:
+            flat_grads = []
+            with torch.no_grad():
+                for t in TARGETS:
+                    if t not in helper.targets:
+                        continue
+                    ag = helper.A_slabs[t].grad
+                    bg = helper.B_slabs[t].grad
+                    if ag is not None:
+                        if not torch.isfinite(ag).all():
+                            ovf = True
+                        flat_grads.append(("A", t, ag))
+                    if bg is not None:
+                        if not torch.isfinite(bg).all():
+                            ovf = True
+                        flat_grads.append(("B", t, bg * scale))
+            g_layout = shm_pool.pack_grads(reply_to, flat_grads)
+            if g_layout is not None:
+                return {"shm_layout": g_layout, "owner_idx": reply_to}, float(loss_sum.item()), ovf
+        grads_cpu = {"A": {}, "B": {}}
         with torch.no_grad():
             for t in TARGETS:
                 if t not in helper.targets:
@@ -535,10 +593,13 @@ class Engine:
                     grads_cpu["B"][t] = (bg.detach().float() * scale).cpu().contiguous()
         return grads_cpu, float(loss_sum.item()), ovf
 
-    def finish_split_step(self, job: JobRun, total_ntok: int, local_loss: float, remote_res: tuple, step_tokens: int):
+    def finish_split_step(self, job: JobRun, total_ntok: int, local_loss: float, remote_res: tuple,
+                          step_tokens: int, shm_pool=None):
         """Primary-GPU side: merge helper grads and execute the single exact AdamW step."""
         t0 = time.time()
         remote_grads, remote_loss, remote_ovf = remote_res
+        if shm_pool is not None and isinstance(remote_grads, dict) and "shm_layout" in remote_grads:
+            remote_grads = shm_pool.unpack_grads(remote_grads["owner_idx"], remote_grads["shm_layout"], self.base.device)
         job.adapter.add_split_grads(remote_grads)
         loss_sum = torch.tensor([local_loss + remote_loss], dtype=torch.float32, device=self.base.device)
         res = self._apply_step_updates([job], {0: total_ntok}, loss_sum, extra_found=[remote_ovf])

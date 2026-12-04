@@ -2,6 +2,7 @@
 adapter_model.safetensors at the root, nothing else."""
 from __future__ import annotations
 
+import functools
 import io
 import json
 import os
@@ -30,8 +31,14 @@ def adapter_config(r, alpha, targets):
                 "use_dora": False, "modules_to_save": None}
 
 
+@functools.lru_cache(maxsize=64)
+def _cached_config_bytes(r: int, alpha: float, targets_key: tuple[str, ...]) -> bytes:
+    return json.dumps(adapter_config(r, alpha, list(targets_key)), indent=2, default=str).encode()
+
+
 def build_tar(state: dict, r, alpha, targets) -> bytes:
-    files = {"adapter_config.json": json.dumps(adapter_config(r, alpha, targets), indent=2, default=str).encode(),
+    cfg_bytes = _cached_config_bytes(int(r), float(alpha), tuple(sorted(targets)))
+    files = {"adapter_config.json": cfg_bytes,
              "adapter_model.safetensors": save(state, metadata={"format": "pt"})}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:

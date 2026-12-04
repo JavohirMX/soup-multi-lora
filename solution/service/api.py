@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import config as C
+from .ipc_shm import SplitShmPool
 from .model import TARGETS
 
 MAX_LR = 2e-4
@@ -109,6 +110,10 @@ class Service:
         self.outbox = self.ctx.Queue()
         self.inboxes = [self.ctx.Queue() for _ in devices]
         self.split_resp_qs = [self.ctx.Queue() for _ in devices]
+        self.shm_pool = SplitShmPool(
+            len(devices),
+            w_dtype=(__import__("torch").float16 if any("cuda" in str(d) for d in devices) else __import__("torch").float32),
+        )
         self.procs = [None for _ in devices]
         self.ready = set()
         self.helper_for: dict[int, int] = {}
@@ -130,7 +135,7 @@ class Service:
         p = self.ctx.Process(
             target=worker_main,
             args=(i, self.devices[i], self.model_path, self.inboxes[i], self.outbox,
-                  self.inboxes, self.split_resp_qs),
+                  self.inboxes, self.split_resp_qs, self.shm_pool),
             daemon=True,
         )
         p.start()
@@ -175,6 +180,7 @@ class Service:
         fast_cnt = [0] * n
         batch_cnt = [0] * n
         stealable = [0] * n
+        unstarted_batch = [0] * n
         splittable = [0] * n
         for s in self.jobs.values():
             w = s.worker
@@ -188,12 +194,14 @@ class Service:
                 batch_tok[w] += s.remaining_tokens
                 batch_step_tok[w] += s.token_count / max(s.total_steps, 1)
                 batch_cnt[w] += 1
+                if s.status == "queued":
+                    unstarted_batch[w] += 1
                 if rem_steps >= 2:
                     stealable[w] += 1
             if (s.spec is not None and s.spec["batch_size"] >= 2 and rem_steps >= 1
                     and s.remaining_tokens >= C.SPLIT_MIN_TOKENS):
                 splittable[w] += 1
-        return fast_tok, batch_tok, batch_step_tok, fast_cnt, batch_cnt, stealable, splittable
+        return fast_tok, batch_tok, batch_step_tok, fast_cnt, batch_cnt, stealable, unstarted_batch, splittable
 
     def _revoke_helper_locked(self, helper_w: int):
         prim = self.helper_for.pop(helper_w, None)
@@ -213,7 +221,7 @@ class Service:
     def _dispatch_locked(self):
         if not self.ready:
             return
-        fast_tok, batch_tok, batch_step_tok, fast_cnt, batch_cnt, stealable, splittable = self._worker_loads_locked()
+        fast_tok, batch_tok, batch_step_tok, fast_cnt, batch_cnt, stealable, unstarted_batch, splittable = self._worker_loads_locked()
         ready_list = sorted(self.ready)
 
         # 1. Fast jobs always dispatch immediately to the ready worker with least fast load
@@ -248,6 +256,7 @@ class Service:
             batch_tok[i] += s.remaining_tokens
             batch_step_tok[i] += s.token_count / max(s.total_steps, 1)
             batch_cnt[i] += 1
+            unstarted_batch[i] += 1
             if s.total_steps - s.done_steps >= 2:
                 stealable[i] += 1
             if (s.spec is not None and s.spec["batch_size"] >= 2
@@ -257,14 +266,22 @@ class Service:
 
         # 2b. Validate active elastic helpers
         for h, prim in list(self.helper_for.items()):
-            if (fast_cnt[h] + batch_cnt[h] > 0 or fast_cnt[prim] + batch_cnt[prim] != 1
+            prim_active = fast_cnt[prim] + batch_cnt[prim]
+            can_keep = prim_active == 1 or (prim_active >= 2 and stealable[prim] == 0)
+            if (fast_cnt[h] + batch_cnt[h] > 0 or not can_keep
                     or splittable[prim] == 0 or h not in self.ready or prim not in self.ready):
                 self._revoke_helper_locked(h)
 
         # 3. Pre-emptive fast-eviction + idle-GPU work-stealing + elastic 2-GPU step splitting
         if len(ready_list) > 1 and time.time() - self.steal_inflight > C.STEAL_COOLDOWN_S:
-            # 3a. Evict batch jobs stranded behind a fast job onto a ready worker with batch capacity
+            # 3a. Evict batch jobs stranded behind a fast job: return unstarted jobs to pending_batch first
             if C.PREEMPT_EVICT:
+                unstarted_paused = [w for w in ready_list if fast_cnt[w] >= 1 and unstarted_batch[w] >= 1]
+                if unstarted_paused:
+                    src = max(unstarted_paused, key=lambda w: (unstarted_batch[w], batch_tok[w]))
+                    self.steal_inflight = time.time()
+                    self.inboxes[src].put(("evict_unstarted", None))
+                    return
                 fast_paused = [w for w in ready_list if fast_cnt[w] >= 1 and stealable[w] >= 1]
                 receivers = [w for w in ready_list if fast_cnt[w] == 0 and batch_step_tok[w] < C.DISPATCH_CAP
                              and batch_cnt[w] < 28]
@@ -273,7 +290,7 @@ class Service:
                     dst = min(receivers, key=lambda w: (batch_cnt[w] > 0, batch_step_tok[w], batch_tok[w]))
                     self._revoke_helper_locked(dst)
                     self.steal_inflight = time.time()
-                    self.inboxes[src].put(("steal", dst))
+                    self.inboxes[src].put(("steal", {"to": dst, "count": min(4, max(1, stealable[src]))}))
                     return
 
             # 3b. Idle-GPU steal or elastic step-splitting when pending queues are empty
@@ -286,12 +303,17 @@ class Service:
                         dst = idle[0]
                         self._revoke_helper_locked(dst)
                         self.steal_inflight = time.time()
-                        self.inboxes[src].put(("steal", dst))
+                        take = min(4, max(1, stealable[src] // 2))
+                        self.inboxes[src].put(("steal", {"to": dst, "count": take}))
                     elif C.ELASTIC_SPLIT:
                         dst = idle[0]
                         if dst not in self.helper_for:
-                            split_cands = [w for w in ready_list if w != dst and fast_cnt[w] + batch_cnt[w] == 1
-                                           and splittable[w] >= 1 and w not in self.helper_for.values()]
+                            split_cands = [
+                                w for w in ready_list
+                                if w != dst
+                                and (fast_cnt[w] + batch_cnt[w] == 1 or (fast_cnt[w] + batch_cnt[w] >= 2 and stealable[w] == 0))
+                                and splittable[w] >= 1 and w not in self.helper_for.values()
+                            ]
                             if split_cands:
                                 src = split_cands[0]
                                 self.helper_for[dst] = src
@@ -320,6 +342,16 @@ class Service:
                     continue
                 if kind == "steal_none":
                     self.steal_inflight = 0.0
+                    continue
+                if kind == "requeued":
+                    self.steal_inflight = 0.0
+                    for jid in b:
+                        s = self.jobs.get(jid)
+                        if s is not None and s.spec is not None and s.status in ("queued", "running"):
+                            s.worker = None
+                            s.status = "queued"
+                            self.pending_batch.append(s)
+                    self._dispatch_locked()
                     continue
                 if kind == "migrate":
                     self.steal_inflight = 0.0

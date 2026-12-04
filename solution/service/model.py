@@ -28,6 +28,9 @@ from .triton_kernels import (
     TritonSGMVOp,
     VarlenFlashAttention,
     VocabChunkedCE,
+    cutlass_varlen_attn,
+    fused_add_rms_norm,
+    has_xformers,
     make_sgmv_tile_plan,
     make_varlen_tile_plan,
 )
@@ -61,6 +64,10 @@ def _qk_norm_rope_impl(
 
 def _silu_mul_impl(gu: torch.Tensor) -> torch.Tensor:
     g, u = gu.chunk(2, dim=-1)
+    return F.silu(g) * u
+
+
+def _silu_mul_pair_impl(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
     return F.silu(g) * u
 
 
@@ -279,10 +286,22 @@ class Batch:
         self.tgt = torch.tensor(tgt, dtype=torch.long, device=dev)
         self.wts = torch.tensor(wts, dtype=torch.float32, device=dev)
         self.cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32, device=dev)
+        self.cu_seqlens_i64 = torch.tensor(cu_seqlens, dtype=torch.int64, device=dev) if (dev.type == "cuda") else None
+        self.seqlens = [len(r[1]) for r in rows]
+        self.pad_ratio = (self.B * self.L) / max(t, 1)
         self.slot_of_pred = slot_of_pred
         self.varlen_plan = None
-        if _TRITON_AVAIL and dev.type == "cuda" and os.environ.get("SOUP_VARLEN_ATTN", "0") == "1":
-            self.varlen_plan = make_varlen_tile_plan(self.cu_seqlens, block_m=32, block_n=32)
+        self.varlen_backend = None
+        vb = os.environ.get("SOUP_VARLEN_BACKEND", "auto")
+        if os.environ.get("SOUP_VARLEN_ATTN", "0") == "1" and vb == "auto":
+            vb = "triton"
+        min_pad = float(os.environ.get("SOUP_VARLEN_MIN_PAD", "1.05"))
+        if dev.type == "cuda" and self.B > 1 and vb != "off" and self.pad_ratio >= min_pad:
+            if vb == "auto":
+                vb = "xformers" if has_xformers() else "njt"
+            self.varlen_backend = vb
+            if vb == "triton" and _TRITON_AVAIL:
+                self.varlen_plan = make_varlen_tile_plan(self.cu_seqlens, block_m=64, block_n=32)
 
         use_sgmv = _TRITON_AVAIL and dev.type == "cuda" and os.environ.get("SOUP_SGMV", "1") != "0"
         self.target_segs: dict[str, list[tuple[int, int, object]]] = {}
@@ -383,10 +402,12 @@ class Forward:
             self._rms = torch.compile(_rms_impl, dynamic=True)
             self._qk_rope = torch.compile(_qk_norm_rope_impl, dynamic=True)
             self._silu_mul = torch.compile(_silu_mul_impl, dynamic=True)
+            self._silu_mul_pair = torch.compile(_silu_mul_pair_impl, dynamic=True)
         else:
             self._rms = _rms_impl
             self._qk_rope = _qk_norm_rope_impl
             self._silu_mul = _silu_mul_impl
+            self._silu_mul_pair = _silu_mul_pair_impl
 
     def _get_stacked_ab(self, bt: Batch, name: str, grp: _TileGroup) -> tuple[torch.Tensor, torch.Tensor]:
         cache = getattr(bt, "_ab_cache", None)
@@ -521,9 +542,9 @@ class Forward:
             Bq = self._get_sgmv_ab(bt, "q_proj", sq)[1][li]
             Bk = self._get_sgmv_ab(bt, "k_proj", sq)[1][li]
             Bv = self._get_sgmv_ab(bt, "v_proj", sq)[1][li]
-            q = TritonSGMVOp.apply(hq.contiguous(), Bq, sq.t_seg, sq.t_s, sq.t_e, sq.seg_ts, sq.seg_te, q, sq.all_cover)
-            k = TritonSGMVOp.apply(hk.contiguous(), Bk, sq.t_seg, sq.t_s, sq.t_e, sq.seg_ts, sq.seg_te, k, sq.all_cover)
-            v = TritonSGMVOp.apply(hv.contiguous(), Bv, sq.t_seg, sq.t_s, sq.t_e, sq.seg_ts, sq.seg_te, v, sq.all_cover)
+            q = TritonSGMVOp.apply(hq, Bq, sq.t_seg, sq.t_s, sq.t_e, sq.seg_ts, sq.seg_te, q, sq.all_cover)
+            k = TritonSGMVOp.apply(hk, Bk, sq.t_seg, sq.t_s, sq.t_e, sq.seg_ts, sq.seg_te, k, sq.all_cover)
+            v = TritonSGMVOp.apply(hv, Bv, sq.t_seg, sq.t_s, sq.t_e, sq.seg_ts, sq.seg_te, v, sq.all_cover)
             return q, k, v
         gq, gk, gv = bt.target_group.get("q_proj"), bt.target_group.get("k_proj"), bt.target_group.get("v_proj")
         if gq is not None and gq is gk and gq is gv:
@@ -585,7 +606,7 @@ class Forward:
             v = v + dv
         return q, k, v
 
-    def _apply_fused_gu_lora(self, gu: torch.Tensor, x: torch.Tensor, li: int, bt: Batch) -> torch.Tensor:
+    def _apply_fused_gu_lora_pair(self, gu: torch.Tensor, x: torch.Tensor, li: int, bt: Batch) -> tuple[torch.Tensor, torch.Tensor]:
         sg, su = bt.sgmv_group.get("gate_proj"), bt.sgmv_group.get("up_proj")
         if sg is not None and sg is su:
             A_gu = self._get_sgmv_fused_a(bt, ("gate_proj", "up_proj"), sg)
@@ -594,9 +615,9 @@ class Forward:
             Bg = self._get_sgmv_ab(bt, "gate_proj", sg)[1][li]
             Bu = self._get_sgmv_ab(bt, "up_proj", sg)[1][li]
             g, u = gu.chunk(2, dim=-1)
-            g = TritonSGMVOp.apply(hg.contiguous(), Bg, sg.t_seg, sg.t_s, sg.t_e, sg.seg_ts, sg.seg_te, g, sg.all_cover)
-            u = TritonSGMVOp.apply(hu.contiguous(), Bu, sg.t_seg, sg.t_s, sg.t_e, sg.seg_ts, sg.seg_te, u, sg.all_cover)
-            return torch.cat([g, u], dim=-1)
+            g = TritonSGMVOp.apply(hg, Bg, sg.t_seg, sg.t_s, sg.t_e, sg.seg_ts, sg.seg_te, g, sg.all_cover)
+            u = TritonSGMVOp.apply(hu, Bu, sg.t_seg, sg.t_s, sg.t_e, sg.seg_ts, sg.seg_te, u, sg.all_cover)
+            return g, u
         gg, gu_grp = bt.target_group.get("gate_proj"), bt.target_group.get("up_proj")
         if gg is not None and gg is gu_grp:
             x_tile = gg.pack_x(x)
@@ -609,7 +630,7 @@ class Forward:
             g, u = gu.chunk(2, dim=-1)
             g = gg.unpack_add(g, torch.bmm(hg, Bg).view(km, g.shape[-1]))
             u = gg.unpack_add(u, torch.bmm(hu, Bu).view(km, u.shape[-1]))
-            return torch.cat([g, u], dim=-1)
+            return g, u
         ag, au = bt.target_segs["gate_proj"], bt.target_segs["up_proj"]
         if (sg is None and gg is None and gu_grp is None and 1 <= len(ag) <= 3 and len(ag) == len(au)
                 and all(g_[2] is u_[2] and g_[0] == u_[0] and g_[1] == u_[1] for g_, u_ in zip(ag, au))):
@@ -637,21 +658,28 @@ class Forward:
                 du_p.append(x.new_zeros(bt.T - pos, out_dim))
             dg = dg_p[0] if len(dg_p) == 1 else torch.cat(dg_p, dim=0)
             du = du_p[0] if len(du_p) == 1 else torch.cat(du_p, dim=0)
-            return torch.cat([g + dg, u + du], dim=-1)
+            return g + dg, u + du
         x_tile_cache = {}
         dg = self._lora_delta(x, li, "gate_proj", bt, x_tile_cache)
         du = self._lora_delta(x, li, "up_proj", bt, x_tile_cache)
-        if dg is None and du is None:
-            return gu
         g, u = gu.chunk(2, dim=-1)
         if dg is not None:
             g = g + dg
         if du is not None:
             u = u + du
+        return g, u
+
+    def _apply_fused_gu_lora(self, gu: torch.Tensor, x: torch.Tensor, li: int, bt: Batch) -> torch.Tensor:
+        g, u = self._apply_fused_gu_lora_pair(gu, x, li, bt)
         return torch.cat([g, u], dim=-1)
 
     def _lin(self, x: torch.Tensor, li: int, name: str, bt: Batch, W: torch.Tensor) -> torch.Tensor:
         y = F.linear(x, W)
+        sgrp = bt.sgmv_group.get(name)
+        if sgrp is not None:
+            A_all, B_all = self._get_sgmv_ab(bt, name, sgrp)
+            h_s = TritonSGMVOp.apply(x, A_all[li], sgrp.t_seg, sgrp.t_s, sgrp.t_e, sgrp.seg_ts, sgrp.seg_te, None, sgrp.all_cover)
+            return TritonSGMVOp.apply(h_s, B_all[li], sgrp.t_seg, sgrp.t_s, sgrp.t_e, sgrp.seg_ts, sgrp.seg_te, y, sgrp.all_cover)
         d = self._lora_delta(x, li, name, bt, {})
         return y if d is None else y + d
 
@@ -665,9 +693,14 @@ class Forward:
         k = k.view(T, m.n_kv, m.head_dim)
         v = v.view(T, m.n_kv, m.head_dim)
         q, k = self._qk_rope(q, k, P["q_norm"], P["k_norm"], cos, sin, m.eps)
-        if bt.varlen_plan is not None:
-            q_s, q_e, q_m0, kv_s, kv_e, kv_n0 = bt.varlen_plan
-            o = VarlenFlashAttention.apply(q, k, v, q_s, q_e, q_m0, kv_s, kv_e, kv_n0).reshape(T, m.q_dim)
+        if bt.varlen_backend is not None:
+            o = cutlass_varlen_attn(
+                q, k, v, bt.cu_seqlens,
+                cu_seqlens_i64=bt.cu_seqlens_i64,
+                seqlens=bt.seqlens,
+                varlen_plan=bt.varlen_plan,
+                backend=bt.varlen_backend,
+            ).reshape(T, m.q_dim)
         else:
             if not m.use_gqa:
                 rep = m.n_heads // m.n_kv
@@ -690,10 +723,14 @@ class Forward:
 
                 o = F.scaled_dot_product_attention(pad(q), pad(k), pad(v), is_causal=True, enable_gqa=m.use_gqa)
                 o = o.transpose(1, 2).reshape(BL, m.q_dim).index_select(0, bt.flat)
-        h = h + self._lin(o, li, "o_proj", bt, P["o_proj"])
-        x = self._rms(h, P["post_norm"], m.eps)
-        gu = self._apply_fused_gu_lora(F.linear(x, P["gate_up_proj"]), x, li, bt)
-        return h + self._lin(self._silu_mul(gu), li, "down_proj", bt, P["down_proj"])
+        o_delta = self._lin(o, li, "o_proj", bt, P["o_proj"])
+        if os.environ.get("SOUP_FUSED_RMS", "1") != "0" and _TRITON_AVAIL and h.is_cuda and h.dtype == torch.float16:
+            x, h = fused_add_rms_norm(h, o_delta, P["post_norm"], m.eps)
+        else:
+            h = h + o_delta
+            x = self._rms(h, P["post_norm"], m.eps)
+        g, u = self._apply_fused_gu_lora_pair(F.linear(x, P["gate_up_proj"]), x, li, bt)
+        return h + self._lin(self._silu_mul_pair(g, u), li, "down_proj", bt, P["down_proj"])
 
     def hidden(self, bt: Batch):
         m = self.m
@@ -710,9 +747,13 @@ class Forward:
     def token_losses(self, bt: Batch):
         """Per answer-token loss (fp32), aligned with bt.pred / bt.tgt / bt.wts."""
         h = self.hidden(bt).index_select(0, bt.pred)
-        ce_mode = os.environ.get("SOUP_CE_MODE", "vocab")
+        ce_mode = os.environ.get("SOUP_CE_MODE", "adaptive")
         if _HAS_TRITON and h.is_cuda and h.dtype == torch.float16 and ce_mode != "pytorch" and os.environ.get("SOUP_TRITON_CE", "1") != "0":
-            if ce_mode == "vocab":
+            n = h.shape[0]
+            ce_full_max = int(os.environ.get("SOUP_CE_FULL_MAX", "512"))
+            if ce_mode == "adaptive" and n <= ce_full_max:
+                return TritonChunkedCE.apply(h, self.m.lm_head, bt.tgt, max(n, 1))
+            if ce_mode in ("vocab", "adaptive"):
                 v_chunk = int(os.environ.get("SOUP_V_CHUNK", "8192"))
                 return VocabChunkedCE.apply(h, self.m.lm_head, bt.tgt, v_chunk)
             return TritonChunkedCE.apply(h, self.m.lm_head, bt.tgt, self.ce_chunk)

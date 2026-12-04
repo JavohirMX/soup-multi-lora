@@ -445,6 +445,105 @@ subprocess.run("rm -rf /kaggle/working/stand-out/drive/adapters /kaggle/working/
 '''
 
 
+V18_SUITE = r'''
+import json, os, signal, subprocess, time, urllib.request
+
+bench = json.load(open("/kaggle/working/bench.json"))
+
+# 1. Pick fastest parity-clean Varlen Attention backend vs padded SDPA
+va = bench.get("v18_varlen_attn", {})
+e2e_va = {r["backend"]: r["tok_per_s"] for r in va.get("hetero_e2e", []) if "tok_per_s" in r}
+base_tps = e2e_va.get("off", 0)
+best_vb = "off"
+for r in va.get("backends", []):
+    bk = r.get("backend")
+    if ("error" not in r and r.get("o_diff", 9) < 0.02 and r.get("dq_diff", 9) < 0.05
+            and e2e_va.get(bk, 0) > base_tps):
+        base_tps = e2e_va[bk]
+        best_vb = bk
+
+# 2. Pick CE crossover & V_CHUNK
+ce_rows = [r for r in bench.get("v18_ce_adaptive", []) if "ms" in r and r.get("loss_diff", 9) < 0.01]
+full_wins = [r["n_tok"] for r in ce_rows if r["mode"] == "triton_full"
+             and r["ms"] < min((x["ms"] for x in ce_rows if x["n_tok"] == r["n_tok"] and x["mode"] != "triton_full"), default=1e9)]
+ce_full_max = max(full_wins) if full_wins else 0
+ce_2048 = [r for r in ce_rows if r["n_tok"] == 2048 and r["mode"].startswith("vocab_")]
+best_v_chunk = min(ce_2048, key=lambda r: r["ms"])["mode"].split("_")[1] if ce_2048 else "8192"
+
+# 3. Verify Static CUDAGraph buckets (zero overflows, speedup > 1.05x, parity < 0.02)
+cg_rows = [r for r in bench.get("v18_cudagraph", []) if "cg_ms" in r]
+def _cg_ok(r):
+    return (r.get("done_g") == r.get("done_e") and r.get("ovf_g", 0) == 0
+            and r.get("param_rel_diff", 9) < 0.02 and r.get("loss_diff", 9) < 0.02
+            and r["cg_ms"] < r["eager_ms"] * 0.95)
+good_L = sorted({r["L"] for r in cg_rows if r.get("bs") == 1 and _cg_ok(r)})
+b2_ok = bool(good_L) and all(any(r.get("bs") == 2 and r.get("L") == L and _cg_ok(r) for r in cg_rows) for L in good_L)
+
+# 4. Verify SHM 2-GPU Split-Step crossover
+sp_rows = [r for r in (bench.get("v18_shm_split") or []) if isinstance(r, dict) and "split_ms" in r
+           and r.get("param_rel_diff", 9) < 0.02 and r.get("loss_diff", 9) < 0.02]
+split_ok = bool(sp_rows) and any(r["split_ms"] < r["single_ms"] for r in sp_rows)
+small_sp = next((r for r in sp_rows if r["regime"] == "steady_bs8_small"), None)
+split_min_tok = "768" if (small_sp and small_sp["split_ms"] < small_sp["single_ms"] * 0.92) else "1280"
+
+resolved = {
+    "SOUP_VARLEN_BACKEND": best_vb,
+    "SOUP_CE_MODE": "adaptive",
+    "SOUP_CE_FULL_MAX": str(ce_full_max),
+    "SOUP_V_CHUNK": str(best_v_chunk),
+    "SOUP_FUSED_RMS": "1",
+    "SOUP_FUSED_ADAMW": "1",
+    "SOUP_N1_GRAPH": "1" if good_L else "0",
+    "SOUP_N1_BUCKETS": ",".join(str(x) for x in good_L) if good_L else "128,256",
+    "SOUP_CG_MAX_B": "2" if b2_ok else "1",
+    "SOUP_IPC_SHM": "1",
+    "SOUP_ELASTIC_SPLIT": "1" if split_ok else "0",
+    "SOUP_SPLIT_MIN_TOKENS": split_min_tok,
+    "SOUP_PREEMPT_EVICT": "1",
+    "SOUP_SHUFFLE_MODE": "torch",
+}
+print("V18 RESOLVED FLAGS:", json.dumps(resolved, indent=1), flush=True)
+
+OUT = "/kaggle/working/stand-out"
+os.makedirs(OUT, exist_ok=True)
+env = os.environ.copy()
+env.update(resolved)
+svc = subprocess.Popen("cd /kaggle/working/solution && exec bash run.sh > /kaggle/working/stand-out/solution.log 2>&1",
+                       shell=True, start_new_session=True, env=env)
+t0 = time.time()
+while True:
+    try:
+        urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2)
+        break
+    except Exception:
+        time.sleep(2)
+        assert time.time() - t0 < 300 and svc.poll() is None, open(OUT + "/solution.log").read()[-4000:]
+ready_s = round(time.time() - t0, 1)
+print(f"ready after {ready_s}s", flush=True)
+try:
+    subprocess.run(f"cd {KIT} && python stand_drive.py --reference reference.json --out {OUT}/drive --scenarios steady,tiny,hetero",
+                   shell=True, check=True)
+finally:
+    os.killpg(svc.pid, signal.SIGTERM)
+    time.sleep(8)
+subprocess.run(f"cd {KIT} && python stand_quality.py --drive {OUT}/drive --reference reference.json || true", shell=True)
+subprocess.run(f"rm -rf {OUT}/drive/adapters", shell=True)
+d = json.load(open(f"{OUT}/drive/drive.json"))
+q = json.load(open(f"{OUT}/drive/quality.json"))
+summary = {
+    "resolved": resolved,
+    "ready_s": ready_s,
+    "scenarios": {k: v["metrics"] for k, v in d["scenarios"].items()},
+    "quality_by_scenario": q.get("by_scenario"),
+    "quality_pass": q.get("pass"),
+    "counters": d.get("stats", {}).get("counters"),
+    "workers": d.get("stats", {}).get("workers"),
+}
+json.dump(summary, open("/kaggle/working/v18_summary.json", "w"), indent=1)
+print(json.dumps(summary, indent=1), flush=True)
+'''
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--commit", required=True)
@@ -466,6 +565,8 @@ def main():
                     help="dev only: run v14 T4 kernel/graph/split probes + steady/tiny/hetero stand on winners")
     ap.add_argument("--v15", action="store_true",
                     help="dev only: run v15 static CG + 2-GPU split probes, then full 4-scenario stand on winners")
+    ap.add_argument("--v18", action="store_true",
+                    help="dev only: run v18 T4 kernel/varlen/graph/SHM-split probes + steady/tiny/hetero stand")
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--slug", default=None)
     ap.add_argument("--out", default="notebook")
@@ -681,6 +782,21 @@ display(Markdown(open("/kaggle/working/stand-out/score.md").read()))
 import json
 print("SCORE:", json.load(open("/kaggle/working/stand-out/drive/score.json")))
 """),
+        ]
+    elif a.v18:
+        cells += [
+            md("""
+# `dev-v18`: Cutlass/NJT Varlen Attention, Adaptive CE, Zero-Clone SGMV, Fused Norms/AdamW, Fixed Static CUDAGraph & SHM Split-Step
+
+1. Benchmarks `xformers` / `njt` / `triton` Varlen Attention vs padded SDPA, Adaptive CE (`n=64..2048`), Zero-Clone SGMV + Fused RMSNorm/AdamW, Fixed `StaticGraphRunner`, and `SplitShmPool` 2-GPU Split-Step (`~4 min`).
+2. Auto-resolves parity-verified winning flags and runs `steady,tiny,hetero` + `stand_quality.py`.
+"""),
+            code("""
+!pip install -q --only-binary=:all: xformers -c /tmp/soup-constraints.txt || true
+!cd /kaggle/working/src && python tools/bench.py --sections v18 --out /kaggle/working/bench.json 2>&1 | tee /kaggle/working/bench.log
+!python -c "import json; print(json.dumps(json.load(open('/kaggle/working/bench.json')), indent=1)[:16000])"
+"""),
+            code(V18_SUITE),
         ]
     else:
         if a.bench:

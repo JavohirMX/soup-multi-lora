@@ -1,14 +1,17 @@
 """Static-buffer shared-pool CUDA Graph runner for N=1 small-batch (Tiny) steps.
 
-Fixes both dev-v11 (876 MB private pool bloat) and dev-v13 (AccumulateGrad stream invalidation) by:
-1. Decoupling static leaf LoRA weight/grad buffers from per-job Adapter / AdamW parameters.
-2. Sharing a single graph_pool_handle() across all captured (B, L_cap) buckets.
-3. Capturing strictly fwd + CE + backward on a warmed side stream, with pad positions masked by wts=0.
+Fixes dev-v11 (private pool bloat), dev-v13 (AccumulateGrad stream invalidation), and dev-v17
+(95-kernel VocabChunkedCE inside small buckets & host allocation overhead) by:
+1. Decoupling static fp32 leaf LoRA weight/grad buffers from per-job Adapter / AdamW parameters.
+2. Sharing one torch.cuda.graph_pool_handle() across all captured (B, L_cap) buckets.
+3. Routing small-n buckets (n_pred <= 512) through single-pass TritonChunkedCE (5 kernels total).
+4. Using pre-allocated pinned host staging tensors for non-blocking H2D input copies.
 """
 from __future__ import annotations
 
 import math
 import os
+
 import torch
 import torch.nn.functional as F
 
@@ -21,16 +24,15 @@ from .model import (
     _HAS_TRITON,
     _qk_norm_rope_impl,
     _rms_impl,
-    _silu_mul_impl,
+    _silu_mul_pair_impl,
 )
 
 
 class _StaticAdapterProxy:
     """Adapter-like view exposing pre-allocated static fp32 leaf slabs for CUDA Graph capture.
 
-    Leaf parameters and gradients stay in fp32 (matching Adapter.cast()) so fp16 matmul
-    backward casts gradients to fp32 before accumulation, preventing fp16 >65504 overflows
-    when loss_scale / ntok is large on small batches.
+    Leaf parameters and gradients stay in fp32 so fp16 matmul backward accumulates gradients in
+    fp32, avoiding fp16 (>65504) overflow when loss_scale / ntok is large on small batches.
     """
 
     def __init__(self, r_max: int, base: Base):
@@ -59,10 +61,14 @@ class _StaticAdapterProxy:
         with torch.no_grad():
             self.scale_buf.fill_(float(adapter.scale))
             for t in TARGETS:
-                a_src = adapter.A_slabs[t]
-                b_src = adapter.B_slabs[t]
                 a_dst = self.A_slabs[t]
                 b_dst = self.B_slabs[t]
+                if t not in adapter.targets:
+                    a_dst.zero_()
+                    b_dst.zero_()
+                    continue
+                a_src = adapter.A_slabs[t]
+                b_src = adapter.B_slabs[t]
                 if r < self.r:
                     a_dst.zero_()
                     b_dst.zero_()
@@ -73,6 +79,8 @@ class _StaticAdapterProxy:
         r = adapter.r
         with torch.no_grad():
             for t in TARGETS:
+                if t not in adapter.targets:
+                    continue
                 ag = self.A_slabs[t].grad[:, :r, :]
                 bg = self.B_slabs[t].grad[:, :, :r]
                 a_p = adapter.A_slabs[t]
@@ -88,17 +96,18 @@ class _StaticAdapterProxy:
 
 
 class StaticGraphRunner:
-    """Captures and replays N=1 B in {1,2} (L in {128,256}) fwd+bwd graphs with fp32 static leaf buffers."""
+    """Captures and replays N=1 B in {1,2} (L in {64,128,192,256}) fwd+bwd graphs with fp32 static leaves."""
 
     def __init__(self, base: Base, ce_chunk: int = 1024, r_max: int = 16):
         self.base = base
         self.ce_chunk = ce_chunk
         self.r_max = r_max
         self.enabled = base.device.type == "cuda" and base.dtype == torch.float16
-        raw_b = os.environ.get("SOUP_N1_BUCKETS", "128,256")
+        raw_b = os.environ.get("SOUP_N1_BUCKETS", "64,128,192,256")
         self.allowed_L = tuple(sorted(int(x) for x in raw_b.split(",") if x.strip()))
         self.max_B = int(os.environ.get("SOUP_CG_MAX_B", "2"))
         self.proxy = _StaticAdapterProxy(r_max, base) if self.enabled else None
+        self.graph_pool = torch.cuda.graph_pool_handle() if self.enabled else None
         self.buckets: dict[tuple[int, int], dict] = {}
         self.failed_buckets: set[tuple[int, int]] = set()
 
@@ -106,7 +115,7 @@ class StaticGraphRunner:
         if not self.enabled or not self.allowed_L or job.overflows > 0:
             return None
         s = job.spec
-        if s["r"] > self.r_max or set(s["targets"]) != set(TARGETS):
+        if s["r"] > self.r_max:
             return None
         B = len(rows)
         if B < 1 or B > self.max_B:
@@ -162,7 +171,7 @@ class StaticGraphRunner:
             hg, hu = F.linear(x, a_gu_all[li]).split(self.r_max, dim=-1)
             g = g + F.linear(hg, half_B["gate_proj"][li])
             u = u + F.linear(hu, half_B["up_proj"][li])
-            act = _silu_mul_impl(torch.cat([g, u], dim=-1))
+            act = _silu_mul_pair_impl(g, u)
             d_lin = F.linear(act, P["down_proj"]) + F.linear(F.linear(act, half_A["down_proj"][li]), half_B["down_proj"][li])
             h = h + d_lin
         return _rms_impl(h, m.norm, m.eps)
@@ -184,16 +193,27 @@ class StaticGraphRunner:
         tgt_buf = torch.zeros(n_pred, dtype=torch.long, device=dev)
         wts_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
         losses_buf = torch.zeros(n_pred, dtype=torch.float32, device=dev)
-        cg_ce = os.environ.get("SOUP_CG_CE", "vocab")
+
+        # Pinned CPU staging buffers avoid per-step tensor allocation and enable non-blocking H2D
+        ids_pin = torch.zeros(T, dtype=torch.long, pin_memory=True)
+        pred_pin = torch.zeros(n_pred, dtype=torch.long, pin_memory=True)
+        tgt_pin = torch.zeros(n_pred, dtype=torch.long, pin_memory=True)
+        wts_pin = torch.zeros(n_pred, dtype=torch.float32, pin_memory=True)
+
+        cg_ce = os.environ.get("SOUP_CG_CE", "adaptive")
         v_chunk = int(os.environ.get("SOUP_V_CHUNK", "8192"))
-        use_triton_ce = _HAS_TRITON and cg_ce == "triton" and os.environ.get("SOUP_TRITON_CE", "1") != "0"
+        ce_full_max = int(os.environ.get("SOUP_CE_FULL_MAX", "512"))
+        use_triton_single = _HAS_TRITON and os.environ.get("SOUP_TRITON_CE", "1") != "0" and (
+            cg_ce == "triton" or (cg_ce == "adaptive" and n_pred <= ce_full_max)
+        )
 
         def fwd_bwd():
             h = self._static_hidden(ids_buf, cos_buf, sin_buf, B, L_cap).index_select(0, pred_buf)
-            if cg_ce == "vocab":
+            if use_triton_single:
+                chunk = max(n_pred, 1) if n_pred <= ce_full_max else self.ce_chunk
+                losses = TritonChunkedCE.apply(h, self.base.lm_head, tgt_buf, chunk)
+            elif cg_ce in ("vocab", "adaptive") and _HAS_TRITON and os.environ.get("SOUP_TRITON_CE", "1") != "0":
                 losses = VocabChunkedCE.apply(h, self.base.lm_head, tgt_buf, v_chunk)
-            elif use_triton_ce:
-                losses = TritonChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
             else:
                 losses = ChunkedCE.apply(h, self.base.lm_head, tgt_buf, self.ce_chunk)
             losses_buf.copy_(losses.detach())
@@ -211,7 +231,7 @@ class StaticGraphRunner:
 
             self.proxy.zero_grads()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g, stream=s):
+            with torch.cuda.graph(g, pool=self.graph_pool, stream=s):
                 fwd_bwd()
             torch.cuda.synchronize(dev)
 
@@ -222,6 +242,10 @@ class StaticGraphRunner:
                 "tgt": tgt_buf,
                 "wts": wts_buf,
                 "losses": losses_buf,
+                "ids_pin": ids_pin,
+                "pred_pin": pred_pin,
+                "tgt_pin": tgt_pin,
+                "wts_pin": wts_pin,
                 "B": B,
                 "L_cap": L_cap,
             }
@@ -250,13 +274,11 @@ class StaticGraphRunner:
         T = B * L_cap
         n_pred = B * (L_cap - 1)
 
-        ids_host = [0] * T
         pred_list, tgt_list = [], []
         for b, row in enumerate(rows):
             x, lab = row[1], row[2]
             n = len(x)
             base_off = b * L_cap
-            ids_host[base_off:base_off + n] = x
             if len(row) >= 5:
                 for off, yt in zip(row[3], row[4]):
                     pred_list.append(base_off + off)
@@ -271,14 +293,28 @@ class StaticGraphRunner:
         k_n = len(pred_list)
         if k_n > n_pred:
             return None
-        wts_host = [weight] * k_n + [0.0] * (n_pred - k_n)
-        pred_host = pred_list + [0] * (n_pred - k_n)
-        tgt_host = tgt_list + [0] * (n_pred - k_n)
+        pad_n = n_pred - k_n
+        entry["ids_pin"].zero_()
+        ids_np = entry["ids_pin"].numpy()
+        for b, row in enumerate(rows):
+            x = row[1]
+            base_off = b * L_cap
+            ids_np[base_off:base_off + len(x)] = x
+        entry["pred_pin"].numpy()[:k_n] = pred_list
+        if pad_n:
+            entry["pred_pin"].numpy()[k_n:] = 0
+        entry["tgt_pin"].numpy()[:k_n] = tgt_list
+        if pad_n:
+            entry["tgt_pin"].numpy()[k_n:] = 0
+        wts_np = entry["wts_pin"].numpy()
+        wts_np[:k_n] = weight
+        if pad_n:
+            wts_np[k_n:] = 0.0
 
-        entry["ids"].copy_(torch.tensor(ids_host, dtype=torch.long))
-        entry["pred"].copy_(torch.tensor(pred_host, dtype=torch.long))
-        entry["tgt"].copy_(torch.tensor(tgt_host, dtype=torch.long))
-        entry["wts"].copy_(torch.tensor(wts_host, dtype=torch.float32))
+        entry["ids"].copy_(entry["ids_pin"], non_blocking=True)
+        entry["pred"].copy_(entry["pred_pin"], non_blocking=True)
+        entry["tgt"].copy_(entry["tgt_pin"], non_blocking=True)
+        entry["wts"].copy_(entry["wts_pin"], non_blocking=True)
 
         self.proxy.load_from(job.adapter)
         self.proxy.zero_grads()

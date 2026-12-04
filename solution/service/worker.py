@@ -102,7 +102,19 @@ def _pick_stealable(jobs: dict) -> object | None:
     return max(cands, key=lambda j: (j.adapter is None, j.remaining_steps(), j.remaining_tokens))
 
 
-def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split_resp_qs=None):
+def _pick_stealable_many(jobs: dict, count: int) -> list:
+    """Select up to ``count`` batch jobs to rebalance an idle peer without starving the source."""
+    has_fast = any(j.spec["tier"] == "fast" for j in jobs.values())
+    max_take = len(jobs) if has_fast else max(0, len(jobs) - 1)
+    take = min(max(1, count), max_take)
+    if take <= 0:
+        return []
+    cands = [j for j in jobs.values() if j.spec["tier"] != "fast" and j.remaining_steps() >= 2]
+    cands.sort(key=lambda j: (j.adapter is None, j.remaining_steps(), j.remaining_tokens), reverse=True)
+    return cands[:take]
+
+
+def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split_resp_qs=None, shm_pool=None):
     import torch
 
     from .engine import Engine, JobRun
@@ -159,24 +171,42 @@ def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split
                 split_specs[jid] = body["spec"]
             spec = split_specs[jid]
             try:
-                res = engine.compute_split_grads(spec, body["remote_rows"], body["weights_half"], body["weight"])
+                res = engine.compute_split_grads(
+                    spec, body["remote_rows"], body["weights_half"], body["weight"],
+                    shm_pool=shm_pool, reply_to=body["reply_to"],
+                )
             except Exception:
                 res = ("err", traceback.format_exc()[-500:])
             if split_resp_qs is not None:
                 split_resp_qs[body["reply_to"]].put((jid, res))
             outbox.put(("split_idle", idx, None))
+        elif kind == "evict_unstarted":
+            evicted = [j for j in jobs.values() if j.spec["tier"] != "fast" and j.adapter is None]
+            eids = []
+            for j in evicted:
+                jobs.pop(j.id, None)
+                eids.append(j.id)
+            outbox.put(("requeued", idx, eids))
         elif kind == "steal":
-            target_idx = body
-            victim = _pick_stealable(jobs)
-            if victim is None:
+            if isinstance(body, dict):
+                target_idx = body["to"]
+                count = int(body.get("count", 1))
+            else:
+                target_idx, count = body, 1
+            victims = _pick_stealable_many(jobs, count)
+            if not victims:
                 outbox.put(("steal_none", idx, None))
             else:
-                jobs.pop(victim.id, None)
-                payload = victim.export_migration()
-                victim.adapter = None
+                migrated = []
+                for victim in victims:
+                    jobs.pop(victim.id, None)
+                    payload = victim.export_migration()
+                    victim.adapter = None
+                    migrated.append((victim.id, payload))
                 if dev.type == "cuda":
                     torch.cuda.empty_cache()
-                outbox.put(("migrate", victim.id, {"to": target_idx, "from": idx, "payload": payload}))
+                for v_id, payload in migrated:
+                    outbox.put(("migrate", v_id, {"to": target_idx, "from": idx, "payload": payload}))
         return True
 
     def _emit_results(res):
@@ -222,7 +252,9 @@ def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split
                 if _can_split(sel):
                     j = sel[0]
                     step_tokens = j.next_step_tokens()
-                    local_rows, remote_rows, total_ntok, weight, weights_half = engine.prepare_split_step(j)
+                    local_rows, remote_rows, total_ntok, weight, weights_half = engine.prepare_split_step(
+                        j, shm_pool=shm_pool, owner_idx=idx,
+                    )
                     if local_rows and remote_rows and total_ntok > 0:
                         spec_mini = None
                         if j.id not in split_sent_spec:
@@ -248,7 +280,9 @@ def worker_main(idx, device, model_path, inbox, outbox, peer_inboxes=None, split
                             split_partner = None
                             remote_loss = engine.run_local_split_half(j, remote_rows, weight)
                             remote_res = ({"A": {}, "B": {}}, remote_loss, False)
-                        res = engine.finish_split_step(j, total_ntok, local_loss, remote_res, step_tokens)
+                        res = engine.finish_split_step(
+                            j, total_ntok, local_loss, remote_res, step_tokens, shm_pool=shm_pool,
+                        )
                         _emit_results(res)
                         return True
                 res = engine.iterate(sel)
