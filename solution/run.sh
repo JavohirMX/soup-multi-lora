@@ -16,7 +16,7 @@ fi
 # torchao 0.10 from the image breaks LoRA in current PEFT
 uv pip uninstall --system --python "$PY" -q torchao 2>/dev/null || "$PY" -m pip uninstall -y -q torchao 2>/dev/null || true
 
-if [ "${SOUP_VARLEN_BACKEND:-off}" = "xformers" ] || [ "${SOUP_INSTALL_XFORMERS:-0}" = "1" ]; then
+if [ "${SOUP_VARLEN_BACKEND:-auto}" = "xformers" ] || [ "${SOUP_VARLEN_BACKEND:-auto}" = "auto" ] || [ "${SOUP_INSTALL_XFORMERS:-0}" = "1" ]; then
   if ! "$PY" -c 'import xformers.ops' >/dev/null 2>&1; then
     uv pip install --system --python "$PY" -q --only-binary=:all: xformers mslk --index-url https://download.pytorch.org/whl/cu130 -c /tmp/soup-constraints.txt 2>/dev/null \
       || "$PY" -m pip install -q --only-binary=:all: xformers mslk --index-url https://download.pytorch.org/whl/cu130 -c /tmp/soup-constraints.txt \

@@ -22,7 +22,7 @@ class SplitShmPool:
         self.w_dtype = w_dtype
         self.w_bufs: list[torch.Tensor] = []
         self.g_bufs: list[torch.Tensor] = []
-        self.enabled = n_workers > 1 and os.environ.get("SOUP_IPC_SHM", "0") == "1"
+        self.enabled = n_workers > 1 and os.environ.get("SOUP_IPC_SHM", "1") == "1"
         if not self.enabled:
             return
         try:
