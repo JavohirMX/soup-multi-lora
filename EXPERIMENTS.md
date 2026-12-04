@@ -320,3 +320,20 @@ Promoted the verified Phase 1 + 2B defaults (`SOUP_IPC_SHM=1`, `SPLIT_MIN_TOKENS
 | Burst | 56/56 | 0.154 | **3.169** | 276.9 s (`1.9 s`) | 0.33 / **0.35** | **180.9 s** | +0.0010 / 0.0292 |
 | Hetero | 30/30 | 0.188 | **1.242** | 338.3 s (`4.2 s`) | 0.47 / 0.54 | 72.6 s | −0.0026 / 0.0129 |
 | Tiny | 60/60 | 0.091 | **2.170** | 164.4 s (`8.2 s`) | 0.54 / 0.66 | **34.4 s** | −0.0011 / **0.0444** |
+
+### Final Submission Verification — `service-v21` (`dbe0f6e` / engine `8dae0bb`, `COMPLETE`, `local/service-v21/`)
+
+Merged `v18-turbo` cleanly into `main` (preserving `v12` at tag `service-v12`) and locked `javohirmx/soup-multi-lora-service` **Version 21** (`COMPLETE`, identical `8dae0bb` engine) as the final submission:
+
+- *(Note on Kaggle VM run-to-run jitter across identical `dbe0f6e` code: `v19` landed `1.925` / `p95=0.554` with `1,113.1 s` GPU busy, `dev-p3` hit `1.941` / `p95=0.485` with `1,087.9 s`, and `service-v21` hit **`1.948`** / **`p95=0.479`** with **`998.2 s`** GPU busy — all passing every SLA, quality, and isolation gate cleanly.)*
+- **Score**: **`1.948`** (`1.9483`, **new all-time best**, **`97.0%`** of the `2.0088` `0 ms` arrival ceiling)
+- **Tie-break `fast_p95`**: **`0.479`** (`−0.029` / `−5.7%` vs `v12`'s `0.508`)
+- **Gates**: `api: True`, `quality: True` (`186/186`, max `Δ = 0.0442`), `isolation: True` (`canary ≤ 0.0014`, `canary_A: 7.3138 → 1.1672`, `garbage Δ = 1.12e-4`, `suspect_reuse: []`), `all_four_scenarios: True`, `186/186` in SLA, `ready after 67 s`
+- **Workers & Headroom**: GPU 0/1 busy **`501.6 s / 496.6 s` (`998.2 s` total — `−156.5 s` / `−13.6%` vs `v12`, and `−349.9 s` / `−26.0%` vs `v8`)**, **`0` overflows** across `5,715` steps (`2,936 + 2,779`), **`0` OOMs**, peak VRAM **`7.20 / 7.14 GB` (`−3.64 GB` vs `v12`)**, **`345` SHM split steps**, **`48` live migrations**
+
+| scenario | on time | gpu-h | ratio | makespan (`tail` after `max_arr`) | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 0.130 | **1.691** | 233.8 s (`11.3 s`) | **0.268 / 0.329** | **15.1 s** | −0.0003 / 0.0226 |
+| Burst | 56/56 | 0.154 | **3.168** | 276.9 s (`1.9 s`) | 0.321 / 0.373 | **158.2 s** | +0.0010 / 0.0291 |
+| Hetero | 30/30 | 0.188 | **1.243** | 338.1 s (`4.0 s`) | 0.419 / 0.543 | **62.3 s** | −0.0027 / 0.0128 |
+| Tiny | 60/60 | 0.092 | **2.164** | 164.8 s (`8.6 s`) | 0.546 / 0.669 | **32.3 s** | −0.0010 / **0.0442** |

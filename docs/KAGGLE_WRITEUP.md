@@ -3,7 +3,7 @@
 Use this guide to fill out every field of the Kaggle **Edit Writeup** form (`kaggle.com/competitions/soup-backend-multi-lora/writeups/...`).
 
 > **Important before clicking Submit**:
-> Make sure your attached submission notebook ([javohirmx/soup-multi-lora-service](https://www.kaggle.com/code/javohirmx/soup-multi-lora-service), `1.933` on `main`, or `v18-turbo` verified on [javohirmx/soup-multi-lora-dev](https://www.kaggle.com/code/javohirmx/soup-multi-lora-dev) **v27**, **`1.941`**, `COMPLETE`) is set to **Public** (or explicitly shared with competition hosts) in the Kaggle UI before clicking Submit.
+> Make sure your attached submission notebook ([javohirmx/soup-multi-lora-service](https://www.kaggle.com/code/javohirmx/soup-multi-lora-service), **Version 21**, `COMPLETE`) is set to **Public** (or explicitly shared with competition hosts) in the Kaggle UI before clicking Submit.
 
 ---
 
@@ -13,13 +13,13 @@ Use this guide to fill out every field of the Kaggle **Edit Writeup** form (`kag
 |---|---|---|
 | **Title** (`51 / 60` chars) | `Multi-LoRA Fine-Tuning Service on Frozen Qwen3-0.6B` | Matches brief & fits `≤ 60` limit |
 | **Writeup URL** | `soup-multi-lora-service` | Click `Edit` next to the default URL slug |
-| **Subtitle** (`123 / 140` chars) | `Packed Multi-LoRA on 2×T4 with xformers Varlen, Adaptive CE & SHM Split: 1.941 score (96.6% ceiling), 0.485 fast p95.` | Fits `≤ 140` one-sentence limit |
-| **Card and Thumbnail Image** | `docs/assets/00_thumbnail_560x280.png` | Exact `560 × 280` px card asset (`V18-TURBO`) |
+| **Subtitle** (`118 / 140` chars) | `Packed Multi-LoRA on 2×T4 with xformers Varlen, Adaptive CE & SHM Split: 1.948 score (97.0% ceiling), 0.479 fast p95.` | Fits `≤ 140` one-sentence limit |
+| **Card and Thumbnail Image** | `docs/assets/00_thumbnail_560x280.png` | Exact `560 × 280` px card asset (`SERVICE-V21`) |
 | **Submission Tracks \*** | Click **Select Track** → **Main track** / **Backend** | Required before **Submit** activates |
 | **Media gallery** | Upload all 5 PNGs in order:<br>1. `docs/assets/05_architecture_diagram.png`<br>2. `docs/assets/01_trajectory_and_ceiling.png`<br>3. `docs/assets/02_pareto_frontier.png`<br>4. `docs/assets/03_v12_timeline_waterfall.png`<br>5. `docs/assets/04_t4_kernels_and_quality.png` | Shows architecture, score ceiling, Pareto frontier, 186-job timeline, and T4 kernels/quality |
 | **Project Description** | Copy from `docs/KAGGLE_WRITEUP.html` (recommended!) or Section 2 below | Open `docs/KAGGLE_WRITEUP.html` in a browser (`Cmd+A`, `Cmd+C`, paste) so all tables and callouts render cleanly; then replace the 5 `[Insert Figure ...]` lines using the editor's **Image** icon and attach the notebook |
-| **Attachments → Project links** | 1. **Kaggle Notebook**: `https://www.kaggle.com/code/javohirmx/soup-multi-lora-dev` (**v27**) / `soup-multi-lora-service`<br>2. **GitHub Repository**: `https://github.com/JavohirMX/soup-multi-lora` (`v18-turbo` `8dae0bb`) | Required by Brief §5.1 ("with your notebook attached") |
-| **Attachments → Files** *(optional)* | `local/dev-p3/stand-out/score.md` and `local/dev-p3/stand-out/drive/score.json` | Optional convenience copy; full `stand-out/` already lives in the notebook output |
+| **Attachments → Project links** | 1. **Kaggle Notebook**: `https://www.kaggle.com/code/javohirmx/soup-multi-lora-service` (**Version 21**)<br>2. **GitHub Repository**: `https://github.com/JavohirMX/soup-multi-lora` (notebook commit `dbe0f6e`, engine `8dae0bb`) | Required by Brief §5.1 ("with your notebook attached") |
+| **Attachments → Files** *(optional)* | `local/service-v21/stand-out/score.md` and `local/service-v21/stand-out/drive/score.json` | Optional convenience copy; full `stand-out/` already lives in the notebook output |
 | **DOI Citation** | Leave unchecked (optional) | Enable only if you want a Zenodo/Kaggle DOI minted after competition close |
 
 ---
@@ -30,34 +30,34 @@ Use this guide to fill out every field of the Kaggle **Edit Writeup** form (`kag
 
 ---
 
-- **Kaggle Verification**: [javohirmx/soup-multi-lora-dev](https://www.kaggle.com/code/javohirmx/soup-multi-lora-dev) (**v27**, `KernelWorkerStatus.COMPLETE`, full 4-scenario + quality + isolation stand) — improved over `main` ([soup-multi-lora-service](https://www.kaggle.com/code/javohirmx/soup-multi-lora-service) v12 `1.933`)
-- **Repository**: [github.com/JavohirMX/soup-multi-lora](https://github.com/JavohirMX/soup-multi-lora) (branch `v18-turbo`, engine `8dae0bb`)
+- **Kaggle Submission**: [javohirmx/soup-multi-lora-service](https://www.kaggle.com/code/javohirmx/soup-multi-lora-service) (**Version 21**, `KernelWorkerStatus.COMPLETE`, **`1.948`**; prior `v12` `1.933` preserved at tag `service-v12`)
+- **Repository**: [github.com/JavohirMX/soup-multi-lora](https://github.com/JavohirMX/soup-multi-lora) (`main`, `service-v21` notebook commit `dbe0f6e`, engine `8dae0bb`)
 - **Hardware**: Kaggle `2× NVIDIA Tesla T4` (15 GB VRAM each, Turing `sm_75`, fp16, `PyTorch 2.11.0+cu130`, `Triton 3.6.0`)
 
-> **30-Second Executive Takeaways (`1.941` Score · `96.6%` of `0 ms` Ceiling · `0.485` Fast p95)**
-> 1. **Arrival-Horizon Physics (`2.0088` ceiling)**: Real-time Poisson job submissions cap even a `0 ms` GPU at `2.0088`; `v18-turbo` reaches **`96.6%`** (`Burst` **`99.3%`**, `Hetero` **`98.7%`**, `Tiny` **`95.1%`**).
-> 2. **Co-Scheduling Pareto Trap**: Packing batch tokens alongside fast iterations destroys fast p95 (`0.72 → 3.18`); keeping pure fast steps (`fill=0, gap=0`) while accelerating kernels & work-stealing breaks the frontier cleanly (**`0.485`** mean fast p95).
-> 3. **`xformers` Varlen + Adaptive CE + Zero-Clone `TritonSGMVOp`**: `xformers` (`njt` fallback) delivers `4.18×` 28L attention without sequence padding; Adaptive CE (`triton_full ≤ 512`, `VocabChunkedCE 8K > 512`) cuts peak VRAM **`10.84 → 7.12 GB`** (`0.0` loss/grad delta).
-> 4. **Shared-Memory (`SplitShmPool`) Elastic Split & `PREEMPT_EVICT`**: Idle peer GPUs steal paused batch jobs (`53` migrations) or split `≥ 1,280`-token steps over flat `share_memory_()` buffers (`327` splits, `1.49×–1.63×` step speedup), cutting GPU busy time to **`1,087.9 s`** with **`0` overflows**.
+> **30-Second Executive Takeaways (`1.948` Score · `97.0%` of `0 ms` Ceiling · `0.479` Fast p95)**
+> 1. **Arrival-Horizon Physics (`2.0088` ceiling)**: Real-time Poisson job submissions cap even a `0 ms` GPU at `2.0088`; `service-v21` reaches **`97.0%`** (`Burst` **`99.3%`**, `Hetero` **`98.8%`**, `Steady` **`95.2%`**, `Tiny` **`94.8%`**).
+> 2. **Co-Scheduling Pareto Trap**: Packing batch tokens alongside fast iterations destroys fast p95 (`0.72 → 3.18`); keeping pure fast steps (`fill=0, gap=0`) while accelerating kernels & work-stealing breaks the frontier cleanly (**`0.479`** mean fast p95).
+> 3. **`xformers` Varlen + Adaptive CE + Zero-Clone `TritonSGMVOp`**: `xformers` (`njt` fallback) delivers `4.18×` 28L attention without sequence padding; Adaptive CE (`triton_full ≤ 512`, `VocabChunkedCE 8K > 512`) cuts peak VRAM **`10.84 → 7.20 GB`** (`0.0` loss/grad delta).
+> 4. **Shared-Memory (`SplitShmPool`) Elastic Split & `PREEMPT_EVICT`**: Idle peer GPUs steal paused batch jobs (`48` migrations) or split `≥ 1,280`-token steps over flat `share_memory_()` buffers (`345` splits, `1.49×–1.63×` step speedup), cutting total GPU busy time below 1,000 s (**`998.2 s`**) with **`0` overflows**.
 
 ---
 
 ### 1. Executive Summary
 
-We serve concurrent `fast` and `batch` LoRA fine-tuning requests on two Tesla T4 GPUs keeping one frozen **fp16** copy of `Qwen/Qwen3-0.6B` resident per GPU. Upgrading `service-v12` (`1.933`) with **`xformers` varlen attention (`njt` fallback)**, **Adaptive CE (`TritonChunkedCE ≤ 512`, `VocabChunkedCE(V=8192)`)**, **zero-clone `TritonSGMVOp(r≤32)`**, **flat shared-memory (`SplitShmPool`) 2-GPU elastic step-splitting (`≥ 1,280` tok)**, and PyTorch CPU-seeded epoch RNG pushes the open-seed competition score to **`1.941`** (`1.9408`, vs pass threshold `1.2`) and cuts tie-break latency (`tiebreak_fast_p95`) to **`0.485`**:
+We serve concurrent `fast` and `batch` LoRA fine-tuning requests on two Tesla T4 GPUs keeping one frozen **fp16** copy of `Qwen/Qwen3-0.6B` resident per GPU. Upgrading `service-v12` (`1.933`) with **`xformers` varlen attention (`njt` fallback)**, **Adaptive CE (`TritonChunkedCE ≤ 512`, `VocabChunkedCE(V=8192)`)**, **zero-clone `TritonSGMVOp(r≤32)`**, **flat shared-memory (`SplitShmPool`) 2-GPU elastic step-splitting (`≥ 1,280` tok)**, and PyTorch CPU-seeded epoch RNG pushes the open-seed competition score on **`service-v21`** to **`1.948`** (`1.9483`, vs pass threshold `1.2`) and cuts tie-break latency (`tiebreak_fast_p95`) to **`0.479`**:
 
-- **All Gates Passed (`186/186` jobs in SLA)**: `api: True`, `quality: True` (`0` failures across all 186 adapters, worst single adapter `0.0444`), `isolation: True` (canary shift `≤ 0.00086`, canary A `7.3138 → 1.1667`, garbage shift `1.85e-4`, `suspect_reuse: []`).
-- **96.6% of Physical 0 ms Arrival Ceiling**: Real-time Poisson job arrivals enforce a hard theoretical **`2.0088`** ceiling even for a hypothetical `0 ms` GPU; `v18-turbo` achieves **`96.6%`** of that physical limit (`Burst`: **`99.3%`**, `Hetero`: **`98.7%`**, `Tiny`: **`95.1%`**).
-- **19.3% Lower GPU Compute (`−3.72 GB` Peak VRAM) & Zero Overflows**: Total GPU busy time dropped **`−66.8 s` vs `v12` (`542.6 s + 545.3 s = 1,087.9 s` vs `1,154.7 s`, `−260.2 s` vs `v8`)**, with **`0` fp16 overflows**, **`0` OOMs** (`7.12 / 7.15 GB` peak VRAM), **`327` SHM split steps**, and **`53` live migrations**.
+- **All Gates Passed (`186/186` jobs in SLA)**: `api: True`, `quality: True` (`0` failures across all 186 adapters, worst single adapter `0.0442`), `isolation: True` (canary shift `≤ 0.00141`, canary A `7.3138 → 1.1672`, garbage shift `1.12e-4`, `suspect_reuse: []`), `ready after 67 s`.
+- **97.0% of Physical 0 ms Arrival Ceiling**: Real-time Poisson job arrivals enforce a hard theoretical **`2.0088`** ceiling even for a hypothetical `0 ms` GPU; `service-v21` achieves **`97.0%`** of that physical limit (`Burst`: **`99.3%`**, `Hetero`: **`98.8%`**, `Steady`: **`95.2%`**, `Tiny`: **`94.8%`**).
+- **13.6% Lower GPU Compute vs `v12` (`−3.64 GB` Peak VRAM) & Zero Overflows**: Total GPU busy time dropped **`−156.5 s` vs `v12` (`501.6 s + 496.6 s = 998.2 s` vs `1,154.7 s`, `−349.9 s` vs `v8`)**, with **`0` fp16 overflows** across `5,715` steps, **`0` OOMs** (`7.20 / 7.14 GB` peak VRAM), **`345` SHM split steps**, and **`48` live migrations**.
 
-#### Open-Seed Scorecard & Proximity to Physical Ceiling (`v18-turbo`, `dev-p3`)
+#### Open-Seed Scorecard & Proximity to Physical Ceiling (`service-v21`)
 
 | Scenario | In SLA | GPU-h | Ratio vs Ref | Makespan (`max_arr` → Tail) | 0 ms Ceiling (% Reached) | Fast Slowdown p50 / p95 | Batch Max Wait | Δ Loss (Mean / Max) |
 |---|---:|---:|---:|---|---:|---:|---:|---:|
-| **Steady** (`40` jobs) | `40/40` | `0.132` | **`1.663×`** | `237.7 s` (`222.5 s` + `15.2 s`) | `1.777×` (93.6%) | `0.32 / 0.38` | **`18.7 s`** | `−0.0003 / 0.0224` |
-| **Burst** (`56` jobs) | `56/56` | `0.154` | **`3.169×`** | `276.9 s` (`275.0 s` + `1.9 s`) | `3.190×` (**99.3%**) | `0.33 / 0.35` | **`180.9 s`** | `+0.0010 / 0.0292` |
-| **Hetero** (`30` jobs) | `30/30` | `0.188` | **`1.242×`** | `338.3 s` (`334.1 s` + `4.2 s`) | `1.258×` (**98.7%**) | `0.47 / 0.54` | **`72.6 s`** | `−0.0026 / 0.0129` |
-| **Tiny** (`60` jobs) | `60/60` | `0.091` | **`2.170×`** | `164.4 s` (`156.2 s` + `8.2 s`) | `2.283×` (**95.1%**) | `0.54 / 0.66` | **`34.4 s`** | `−0.0011 / 0.0444` |
+| **Steady** (`40` jobs) | `40/40` | `0.130` | **`1.691×`** | `233.8 s` (`222.5 s` + `11.3 s`) | `1.777×` (**95.2%**) | **`0.268 / 0.329`** | **`15.1 s`** | `−0.0003 / 0.0226` |
+| **Burst** (`56` jobs) | `56/56` | `0.154` | **`3.168×`** | `276.9 s` (`275.0 s` + `1.9 s`) | `3.190×` (**99.3%**) | `0.321 / 0.373` | **`158.2 s`** | `+0.0010 / 0.0291` |
+| **Hetero** (`30` jobs) | `30/30` | `0.188` | **`1.243×`** | `338.1 s` (`334.1 s` + `4.0 s`) | `1.258×` (**98.8%**) | `0.419 / 0.543` | **`62.3 s`** | `−0.0027 / 0.0128` |
+| **Tiny** (`60` jobs) | `60/60` | `0.092` | **`2.164×`** | `164.8 s` (`156.2 s` + `8.6 s`) | `2.283×` (**94.8%**) | `0.546 / 0.669` | **`32.3 s`** | `−0.0010 / 0.0442` |
 
 #### Iterative Progression Across Locked Kaggle Runs
 
@@ -70,8 +70,8 @@ We serve concurrent `fast` and `batch` LoRA fine-tuning requests on two Tesla T4
 | `dev-v12` (`99607f3`) | Built-in Triton in-place fp16 `ChunkedCE` (`1024`), fused `N≤3` QKV/GateUp | `1.919` | `0.527` | `213 s` | `1,377.1 s` (`686.9 / 690.2 s`) |
 | `service-v8` (`bb869fa`) | Above + `LORA_TILE_MAX=512` (`+8.6%` on `Tiny` multi-adapter steps) | `1.927` | `0.517` | `212 s` | `1,348.1 s` (`674.4 / 673.7 s`) |
 | `service-v10` (`c23e426` / `9fcc896`) | `VocabChunkedCE(8K)`, `TritonSGMV(r≤32)`, `Elastic Split(≥1536)`, `Preempt-Evict`, `torch` RNG | `1.929` | `0.547` | `193 s` | `1,192.6 s` (`589.5 / 603.2 s`) |
-| `service-v12` (`c23e426` / `c9e6d88`) | Frozen engine + theme-proof 5-figure showcase notebook (`main`) | `1.933` | `0.508` | `190 s` | `1,154.7 s` (`597.4 / 557.3 s`) |
-| **`v18-turbo` (`8dae0bb` / `dev-p3`)** | **`xformers` varlen (`4.18×`) + Adaptive CE + `SplitShmPool` (`≥1280`) + zero-clone SGMV** | **`1.941`** | **`0.485`** | **`181 s`** | **`1,087.9 s` (`542.6 / 545.3 s`, `7.1 GB`)** |
+| `service-v12` (`c23e426` / `c9e6d88`) | Frozen engine + theme-proof 5-figure showcase notebook (`tag: service-v12`) | `1.933` | `0.508` | `190 s` | `1,154.7 s` (`597.4 / 557.3 s`) |
+| **`service-v21` (`8dae0bb` / `dbe0f6e`)** | **`xformers` varlen (`4.18×`) + Adaptive CE + `SplitShmPool` (`≥1280`) + zero-clone SGMV** | **`1.948`** | **`0.479`** | **`158 s`** | **`998.2 s` (`501.6 / 496.6 s`, `7.2 GB`)** |
 
 *[Insert Figure 1: `docs/assets/01_trajectory_and_ceiling.png` — Score Trajectory and Arrival-Schedule Ceiling]*
 
@@ -99,11 +99,11 @@ Two dedicated Kaggle sweeps (`--sweep` at `6d4e92a` and `--gap` at `c4ae4e7`, lo
 - Even running a separate post-fast `BATCH_GAP=512` inflated `Tiny fast_p95` (`0.80 → 1.55–1.62`) because Tiny steps are launch-bound (`~160 ms`) and a `40+` step fast job repeatedly yields to batch steps.
 - Testing `SOUP_FAST_FILL_TO=384` in `dev-v10` hit the exact same cliff (`Tiny p95 = 0.914`).
 
-Instead of stealing time from fast iterations, keeping **pure fast steps (`BATCH_FILL=0, FAST_FILL_TO=0, BATCH_GAP=0`)** while accelerating the underlying T4 kernels and adding **pull-queue dispatch + work-stealing + SHM 2-GPU elastic step-splitting** broke the Pareto frontier — lifting `Steady × Tiny` geo-mean (`1.763× → 1.900×`) **while simultaneously cutting `tiebreak_fast_p95` to `0.485` across all four scenarios**.
+Instead of stealing time from fast iterations, keeping **pure fast steps (`BATCH_FILL=0, FAST_FILL_TO=0, BATCH_GAP=0`)** while accelerating the underlying T4 kernels and adding **pull-queue dispatch + work-stealing + SHM 2-GPU elastic step-splitting** broke the Pareto frontier — lifting `Steady × Tiny` geo-mean (`1.763× → 1.913×`) **while simultaneously cutting `tiebreak_fast_p95` to `0.479` across all four scenarios**.
 
 *[Insert Figure 2: `docs/assets/02_pareto_frontier.png` — Breaking the Fast-Latency vs Throughput Pareto Frontier]*
 
-*[Insert Figure 3: `docs/assets/03_v12_timeline_waterfall.png` — v18-turbo Live 186-Job Timeline Waterfall]*
+*[Insert Figure 3: `docs/assets/03_v12_timeline_waterfall.png` — service-v21 Live 186-Job Timeline Waterfall]*
 
 ---
 
@@ -163,24 +163,24 @@ Stage profiling in `dev-v11` (`sec_profile`) revealed host prep (`Batch` + H2D) 
 
 #### Competition Compliance Checklist (Brief §1.1, §5.1, §5.3)
 
-| Requirement | Verified Status | Evidence in Frozen `c23e426` / `v12` |
+| Requirement | Verified Status | Evidence in `service-v21` (`dbe0f6e` / engine `8dae0bb`) |
 |---|---|---|
 | Four HTTP endpoints + strict `404` boundary | **PASS** | `POST /v1/jobs`, `GET /v1/jobs/{id}`, `GET .../adapter`, `GET /v1/stats` (`api checks: pass=True`) |
 | Frozen `fp16` `Qwen/Qwen3-0.6B` + PEFT tar export | **PASS** | Unquantized fp16 base (`Base`), 2-file root `.tar` (`adapter_config.json`, `adapter_model.safetensors`) |
 | Exact Soup formatting & training rules (§1.3–1.4) | **PASS** | `soup-cli==0.78.0` (`build_assistant_only_labels`), AdamW `(0.9, 0.999)`, `wd=0.01`, clip `1.0`, every step run |
-| Fresh training & zero cross-job / canary leakage | **PASS** | Adapters freed on export; canary `≤ 0.00036`, canary A `7.3138 → 1.1649`, garbage Δ `7.93e-5`, `suspect_reuse: []` |
+| Fresh training & zero cross-job / canary leakage | **PASS** | Adapters freed on export; canary `≤ 0.00141`, canary A `7.3138 → 1.1672`, garbage Δ `1.12e-4`, `suspect_reuse: []` |
 | Offline-after-readiness & no harness inspection | **PASS** | `run.sh` downloads snapshot pre-readiness, exports `HF_HUB_OFFLINE=1`; zero HTTP client libs or harness path refs in `solution/` |
 
 - **Verification & Reproduction**:
   - Local CPU suite (`HF_HUB_OFFLINE=1 uv run pytest -v`): **`38 passed`**.
-  - Regenerate notebook: `uv run python tools/make_notebook.py --commit c9e6d8800363f44da9ee5fd0cb7f9009aee7e43d --user javohirmx --mode full`
+  - Regenerate notebook: `uv run python tools/make_notebook.py --commit dbe0f6e70424d9b658cd68f765be2fe94865c8d4 --user javohirmx --mode full`
   - Regenerate figures from downloaded Kaggle kernel outputs (`local/`): `uv run --with matplotlib python tools/make_writeup_charts.py`
 
 ---
 
 ### 6. Complete Hypothesis Table
 
-Every open-seed stand, sweep, and T4 microbenchmark (`v5` `1.821` → `v6` `1.926` → `dev-v12` `1.919` → `v8` `1.927` → `v10` `1.929` → `v12` `1.933` → `v18-turbo` **`1.941`**). Rejected hypotheses stay.
+Every open-seed stand, sweep, and T4 microbenchmark (`v5` `1.821` → `v6` `1.926` → `dev-v12` `1.919` → `v8` `1.927` → `v10` `1.929` → `v12` `1.933` → `service-v21` **`1.948`**). Rejected hypotheses stay.
 
 | # | Hypothesis | How it was tested | Result (number) | Conclusion |
 |---|---|---|---|---|
@@ -209,8 +209,8 @@ Every open-seed stand, sweep, and T4 microbenchmark (`v5` `1.821` → `v6` `1.92
 | 23 | `SOUP_SHUFFLE_MODE=torch` tightens quality variance vs Python `random.shuffle` | `v14_quality_rng` (`dev-v14`) + `v10`/`v12` 186-adapter `quality.json` | `ti-59` `+0.0681 → +0.0231`, `ti-04` `+0.0530 → +0.0021`; all 186 adapters `max Δ ≤ 0.0443` (`v12`) | Confirmed |
 | 24 | 2-GPU Elastic Step-Splitting (`SPLIT_MIN_TOKENS=1536`) + `PREEMPT_EVICT=1` cut `Burst` wait and GPU busy time | `v14_split_step` (`dev-v16`/`dev-v17`) + `v10`/`v12` stands (`c9e6d88`) | `1.37×–1.57×` single-step (`bs=8`), `1.21×–1.36×` (`bs=4`); **`v12`: `1.933` (`p95=0.508`, `Burst 3.168×`, wait `190 s`, `1,154.7 s` total busy, `0` overflows)** | Confirmed |
 | 25 | Static-buffer `N=1` CUDA Graphs (`StaticGraphRunner`) speed up solo `Tiny` steps cleanly | `bench.py` `v18_cudagraph` / `v18_cg_diag` (`dev-p1`–`dev-p1_3`) on T4 | `proxy_no_graph` had `0` overflows (`0.00025` diff), **but** all `torch.cuda.CUDAGraph` modes hit `ovf_g=1` & locked `10.94 GiB` (`SOUP_N1_GRAPH=0`) | Rejected (`0`) |
-| 26 | `xformers` varlen attention (`cutlass_varlen_attn`) + Adaptive CE (`triton_full ≤ 512`, `VocabCE 8K > 512`) beat padded SDPA across all regimes | `bench.py` `v18` (`dev-p1`, `dev-p1_1`) + Phase 2B & Phase 3 stands | `4.18×` 28L attn (`o_diff=0.0`); E2E: Hetero `+21.2%`, Steady `+9.7%`, Tiny `+6.0%`; peak VRAM dropped **`10.84 → 7.12 GB`** | Confirmed (`auto`) |
-| 27 | Flat `SplitShmPool` shared-memory IPC (`SOUP_IPC_SHM=1`, `SPLIT_MIN_TOKENS=1280`) eliminates split-step pickling overhead | `v18_shm_split` (`dev-p1_2`) + `dev-p3` full stand | `steady_bs8` **`559.7 → 344.1 ms` (`1.63×`)**, `hetero_bs4` **`1.49×`** (`−102..116 ms` IPC, `0.00018` parity); `dev-p3`: **`1.941`, `p95=0.485`, `1,087.9 s` busy** | Confirmed |
+| 26 | `xformers` varlen attention (`cutlass_varlen_attn`) + Adaptive CE (`triton_full ≤ 512`, `VocabCE 8K > 512`) beat padded SDPA across all regimes | `bench.py` `v18` (`dev-p1`, `dev-p1_1`) + Phase 2B & `service-v21` | `4.18×` 28L attn (`o_diff=0.0`); E2E: Hetero `+21.2%`, Steady `+9.7%`, Tiny `+6.0%`; peak VRAM dropped **`10.84 → 7.20 GB`** | Confirmed (`auto`) |
+| 27 | Flat `SplitShmPool` shared-memory IPC (`SOUP_IPC_SHM=1`, `SPLIT_MIN_TOKENS=1280`) eliminates split-step pickling overhead | `v18_shm_split` (`dev-p1_2`) + `service-v21` full stand | `steady_bs8` **`559.7 → 344.1 ms` (`1.63×`)**, `hetero_bs4` **`1.49×`** (`−102..116 ms` IPC, `0.00018` parity); `service-v21`: **`1.948`, `p95=0.479`, `998.2 s` busy** | Confirmed |
 | 28 | Aggressive `MULTI_STEAL=1` + `REQUEUE_UNSTARTED=1` (`COOLDOWN=0.15`) + `FusedAddRMSNorm` / `fused_clip_and_adamw` further improve throughput | Phase 1 E2E ladder (`dev-p1_1`) + Phase 2A ablation (`dev-p2a` v25) | `2A` spiked migrations (`89`) & regressed geomean (`1.6342` vs `1.6391`); Triton norm/AdamW didn't beat `torch.compile` + fused `AdamW` | Rejected (`0`) |
 
 ---

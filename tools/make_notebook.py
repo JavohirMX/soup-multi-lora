@@ -757,7 +757,7 @@ print_env_banner(COMMIT, KIT)
 |---|---|---|---|
 | **Base Model & Varlen Attn** | `model.py` · `Base`, `Forward`, `cutlass_varlen_attn` | Fused `qkv_proj` / `gate_up_proj`, compiled RMS/RoPE/SwiGLU, `xformers` varlen attention (`njt` fallback, `min_pad=1.01`) | **3.97×–4.18×** 28L attention (`+21.2%` E2E on Hetero), zero sequence-padding waste |
 | **Kernels & VRAM** | `triton_kernels.py`, `model.py` | Adaptive CE (`triton_full` `≤512`, `VocabChunkedCE(V=8192)` `>512`), zero-clone `TritonSGMVOp(r≤32)`, zero-cat MLP LoRA | **7.12 / 7.15 GB** peak VRAM (`−3.7 GB` vs `v12`), exact CE parity |
-| **Dual-GPU Pull Queue** | `api.py`, `worker.py` | Fast-first dispatch (`_rr`), central batch pull (`CAP=6144`), `LRSF` above `120s` slack, `PREEMPT_EVICT` | Cuts mean fast p95 to **`0.485`** (`Steady 0.384`); **96.6%** of `0 ms` ceiling |
+| **Dual-GPU Pull Queue** | `api.py`, `worker.py` | Fast-first dispatch (`_rr`), central batch pull (`CAP=6144`), `LRSF` above `120s` slack, `PREEMPT_EVICT` | Cuts mean fast p95 to **`0.479`** (`Steady 0.329`); **97.0%** of `0 ms` ceiling |
 | **2-GPU Elastic Split (`SHM`)** | `engine.py`, `worker.py`, `ipc_shm.py` | Flat `SplitShmPool` shared-memory weight/grad transfer for single steps `≥ 1,280` tok across idle peer GPU | **1.49×–1.63×** single-step speedup (`−100+ ms` IPC); `327` splits cleanly executed |
 | **Quality & Isolation** | `engine.py`, `export.py` | PyTorch-seeded epoch RNG (`torch` mode), overflow guards, cached-config 2-file `.tar` export, immediate GPU free | **0** overflows, **0** OOMs, `186/186` quality pass (`max Δloss ≤ 0.0444`) |
 
