@@ -366,8 +366,12 @@ def _shm_helper_proc(model_path: str, req_q, resp_q, shm_pool):
         msg = req_q.get()
         if msg is None:
             break
-        spec_mini, remote_rows, weights_half, weight = msg
-        res = e1.compute_split_grads(spec_mini, remote_rows, weights_half, weight, shm_pool=shm_pool, reply_to=0)
+        spec_mini, remote_rows, weights_half, weight, use_shm = msg
+        res = e1.compute_split_grads(
+            spec_mini, remote_rows, weights_half, weight,
+            shm_pool=shm_pool if use_shm else None,
+            reply_to=0 if use_shm else None,
+        )
         resp_q.put(res)
 
 
@@ -408,7 +412,7 @@ def _probe_v18_shm_split(base: Base, out: dict, synth_job):
                     tok = jr.next_step_tokens()
                     lr, rr, ntok, wt, wh = e0.prepare_split_step(jr, shm_pool=_pool, owner_idx=0)
                     spec_mini = {"r": jr.spec["r"], "alpha": jr.spec["alpha"], "targets": jr.spec["targets"]}
-                    req_q.put((spec_mini, rr, wh, wt))
+                    req_q.put((spec_mini, rr, wh, wt, _pool is not None))
                     loc_l = e0.run_local_split_half(jr, lr, wt)
                     rem_res = resp_q.get(timeout=60)
                     e0.finish_split_step(jr, ntok, loc_l, rem_res, tok, shm_pool=_pool)
@@ -455,9 +459,131 @@ def _probe_v18_shm_split(base: Base, out: dict, synth_job):
     out["v18_shm_split"] = res
 
 
+def _probe_v18_cg_diag(base: Base, out: dict, synth_job):
+    """Isolate exact cause of StaticGraphRunner ovf_g=1 on (bs=1, L=128, r=16)."""
+    res = []
+    bs, L, r, tgs = 1, 128, 16, list(TARGETS)
+    j_ref = synth_job("eg", 64, bs, max(32, L // 2), int(L * 0.85), r=r, targets=tgs, seed=5)
+    prev = {k: os.environ.get(k) for k in ("SOUP_N1_GRAPH", "SOUP_CG_CE", "SOUP_CE_MODE", "SOUP_FUSED_ADAMW")}
+    try:
+        os.environ["SOUP_CE_MODE"] = "vocab"
+        os.environ["SOUP_CG_CE"] = "vocab"
+        os.environ["SOUP_FUSED_ADAMW"] = "0"
+        os.environ["SOUP_N1_GRAPH"] = "0"
+        e_e = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+        j_e = copy.deepcopy(j_ref)
+        for _ in range(10):
+            e_e.iterate([j_e])
+        _sync()
+        p_e = torch.cat([p.detach().flatten() for p in j_e.adapter.params])
+
+        for mode_name, do_warmup, use_graph, own_pool, extra_sync in (
+            ("proxy_no_graph", False, False, False, False),
+            ("cg_single_own_pool", False, True, True, False),
+            ("cg_single_shared_pool", False, True, False, False),
+            ("cg_warmup_shared_pool", True, True, False, False),
+            ("cg_warmup_sync_h2d", True, True, False, True),
+        ):
+            try:
+                os.environ["SOUP_N1_GRAPH"] = "1"
+                e_cg = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
+                gr = e_cg.graph_runner
+                if not use_graph:
+                    # Monkeypatch run_step to execute static fwd_bwd eagerly without CUDA graph
+                    def _eager_static(job, rows, weight):
+                        key = gr.can_run(job, rows)
+                        B, L_cap = key
+                        dev = base.device
+                        T, n_pred = B * L_cap, B * (L_cap - 1)
+                        ids_b = torch.zeros(T, dtype=torch.long, device=dev)
+                        pos = torch.arange(L_cap, dtype=torch.long, device=dev).repeat(B)
+                        cos_b, sin_b = base.cos[pos][:, None, :].contiguous(), base.sin[pos][:, None, :].contiguous()
+                        pred_b = torch.zeros(n_pred, dtype=torch.long, device=dev)
+                        tgt_b = torch.zeros(n_pred, dtype=torch.long, device=dev)
+                        wts_b = torch.zeros(n_pred, dtype=torch.float32, device=dev)
+                        pl, tl_ = [], []
+                        for b, row in enumerate(rows):
+                            x = row[1]
+                            ids_b[b * L_cap:b * L_cap + len(x)] = torch.tensor(x, dtype=torch.long, device=dev)
+                            for off, yt in zip(row[3], row[4]):
+                                pl.append(b * L_cap + off)
+                                tl_.append(yt)
+                        k_n = len(pl)
+                        pred_b[:k_n] = torch.tensor(pl, dtype=torch.long, device=dev)
+                        tgt_b[:k_n] = torch.tensor(tl_, dtype=torch.long, device=dev)
+                        wts_b[:k_n] = weight
+                        gr.proxy.load_from(job.adapter)
+                        gr.proxy.zero_grads()
+                        h = gr._static_hidden(ids_b, cos_b, sin_b, B, L_cap).index_select(0, pred_b)
+                        from service.triton_kernels import VocabChunkedCE
+                        losses = VocabChunkedCE.apply(h, base.lm_head, tgt_b, 8192)
+                        (losses * wts_b).sum().backward()
+                        gr.proxy.copy_grads_to(job.adapter)
+                        return float(losses[:k_n].sum().item())
+                    gr.run_step = _eager_static
+                elif own_pool:
+                    gr.graph_pool = None
+                if extra_sync:
+                    orig_run = gr.run_step
+                    def _sync_run(job, rows, weight, _orig=orig_run):
+                        torch.cuda.synchronize()
+                        return _orig(job, rows, weight)
+                    gr.run_step = _sync_run
+                if do_warmup:
+                    gr.warmup_common()
+                j_g = copy.deepcopy(j_ref)
+                ovf_info = []
+                # Hook copy_grads_to to inspect grads before _apply_step_updates zeroes them
+                orig_cp = gr.proxy.copy_grads_to
+                step_box = [0]
+                def _spy_cp(adapter):
+                    orig_cp(adapter)
+                    nonf = []
+                    for t in TARGETS:
+                        ag, bg = gr.proxy.A_slabs[t].grad, gr.proxy.B_slabs[t].grad
+                        if not torch.isfinite(ag).all() or not torch.isfinite(bg).all():
+                            nonf.append(t)
+                    if nonf:
+                        # Also find bad layers
+                        bad_A = [li for li in range(base.n_layers) if not torch.isfinite(gr.proxy.A_slabs[nonf[0]].grad[li]).all()]
+                        bad_B = [li for li in range(base.n_layers) if not torch.isfinite(gr.proxy.B_slabs[nonf[0]].grad[li]).all()]
+                        ovf_info.append({"step": step_box[0], "nonf_targets": nonf, "bad_layers_A": bad_A[:6], "bad_layers_B": bad_B[:6]})
+                gr.proxy.copy_grads_to = _spy_cp
+                for si in range(10):
+                    step_box[0] = si
+                    e_cg.iterate([j_g])
+                _sync()
+                p_g = torch.cat([p.detach().flatten() for p in j_g.adapter.params])
+                rec = {
+                    "mode": mode_name,
+                    "done_g": j_g.done_steps, "ovf_g": j_g.overflows,
+                    "ovf_info": ovf_info,
+                    "param_rel_diff": round(float((p_e - p_g).norm() / (p_e.norm() + 1e-12)), 6),
+                    "loss_diff": round(abs(j_e.last_loss - j_g.last_loss), 5),
+                }
+                del e_cg, j_g
+                torch.cuda.empty_cache()
+            except Exception:
+                rec = {"mode": mode_name, "error": traceback.format_exc()[-1000:]}
+            print("v18_cg_diag", rec, flush=True)
+            res.append(rec)
+    finally:
+        for k, v in prev.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    out["v18_cg_diag"] = res
+
+
 def sec_v18_probes(base: Base, out: dict, synth_job, kit: str | None = None):
     _probe_v18_varlen(base, out, synth_job)
     _probe_v18_ce_adaptive(base, out)
     _probe_v18_kernels_e2e(base, out, synth_job)
     _probe_v18_cudagraph(base, out, synth_job)
+    _probe_v18_shm_split(base, out, synth_job)
+
+
+def sec_v18_cg_shm(base: Base, out: dict, synth_job):
+    _probe_v18_cg_diag(base, out, synth_job)
     _probe_v18_shm_split(base, out, synth_job)
