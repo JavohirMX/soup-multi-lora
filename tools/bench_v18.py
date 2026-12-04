@@ -222,8 +222,9 @@ def _probe_v18_kernels_e2e(base: Base, out: dict, synth_job):
             ("0_v12_like", {"SOUP_FUSED_RMS": "0", "SOUP_FUSED_ADAMW": "0", "SOUP_CE_MODE": "vocab", "SOUP_CE_FULL_MAX": "0", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
             ("1_plus_rms", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "0", "SOUP_CE_MODE": "vocab", "SOUP_CE_FULL_MAX": "0", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
             ("2_plus_adamw", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "vocab", "SOUP_CE_FULL_MAX": "0", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
-            ("3_plus_adapce", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_CE_FULL_MAX": "512", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
-            ("4_plus_njt", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_CE_FULL_MAX": "512", "SOUP_VARLEN_BACKEND": "njt", "SOUP_N1_GRAPH": "0"}),
+            ("3_plus_adapce", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_CE_FULL_MAX": "512", "SOUP_V_CHUNK": "8192", "SOUP_VARLEN_BACKEND": "off", "SOUP_N1_GRAPH": "0"}),
+            ("4_plus_njt", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_CE_FULL_MAX": "512", "SOUP_V_CHUNK": "8192", "SOUP_VARLEN_BACKEND": "njt", "SOUP_N1_GRAPH": "0"}),
+            ("4_plus_xformers", {"SOUP_FUSED_RMS": "1", "SOUP_FUSED_ADAMW": "1", "SOUP_CE_MODE": "adaptive", "SOUP_CE_FULL_MAX": "512", "SOUP_V_CHUNK": "8192", "SOUP_VARLEN_BACKEND": "xformers", "SOUP_N1_GRAPH": "0"}),
         ):
             prev = {k: os.environ.get(k) for k in env_set}
             os.environ.update(env_set)
@@ -273,16 +274,20 @@ def _probe_v18_cudagraph(base: Base, out: dict, synth_job):
         os.environ["SOUP_CG_CE"] = "adaptive"
         os.environ["SOUP_FUSED_ADAMW"] = "1"
         cases = [
-            (1, 64, 16, list(TARGETS)),
-            (1, 128, 16, list(TARGETS)),
-            (1, 128, 8, list(TARGETS)),
-            (1, 256, 16, list(TARGETS)),
-            (2, 128, 16, list(TARGETS)),
-            (2, 256, 16, list(TARGETS)),
-            (1, 128, 16, ["q_proj", "v_proj"]),
+            (1, 64, 16, list(TARGETS), "adaptive", "1"),
+            (1, 128, 16, list(TARGETS), "adaptive", "1"),
+            (1, 128, 16, list(TARGETS), "vocab", "0"),
+            (1, 128, 8, list(TARGETS), "adaptive", "1"),
+            (1, 256, 16, list(TARGETS), "adaptive", "1"),
+            (2, 128, 16, list(TARGETS), "adaptive", "1"),
+            (2, 256, 16, list(TARGETS), "adaptive", "1"),
+            (2, 256, 16, list(TARGETS), "vocab", "0"),
+            (1, 128, 16, ["q_proj", "v_proj"], "adaptive", "1"),
         ]
-        for bs, L, r, tgs in cases:
+        for bs, L, r, tgs, cg_ce_mode, fa_mode in cases:
             try:
+                os.environ["SOUP_CG_CE"] = cg_ce_mode
+                os.environ["SOUP_FUSED_ADAMW"] = fa_mode
                 os.environ["SOUP_N1_GRAPH"] = "0"
                 e_eager = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
                 j_e = synth_job("eg", 64, bs, max(32, L // 2), int(L * 0.85), r=r, targets=tgs, seed=5)
@@ -300,12 +305,24 @@ def _probe_v18_cudagraph(base: Base, out: dict, synth_job):
                 e_cg = Engine(base, mb_tokens=4096, mb_pad=8192, ce_chunk=1024)
                 e_cg.graph_runner.warmup_common()
                 torch.cuda.reset_peak_memory_stats()
-                for _ in range(2):
+                ovf_events = []
+                def _run_cg_step(si):
+                    prev_ovf = j_g.overflows
                     e_cg.iterate([j_g])
+                    if j_g.overflows > prev_ovf:
+                        bad = [i for i, p in enumerate(j_g.adapter.params)
+                               if p.grad is not None and not torch.isfinite(p.grad).all()]
+                        mx = float(max(float(e_cg.graph_runner.proxy.A_slabs[t].grad.abs().max())
+                                       for t in TARGETS))
+                        mxb = float(max(float(e_cg.graph_runner.proxy.B_slabs[t].grad.abs().max())
+                                        for t in TARGETS))
+                        ovf_events.append({"step": si, "bad_grads": bad, "px_maxA": mx, "px_maxB": mxb})
+                for si in range(2):
+                    _run_cg_step(si)
                 _sync()
                 t0 = time.perf_counter()
-                for _ in range(8):
-                    e_cg.iterate([j_g])
+                for si in range(2, 10):
+                    _run_cg_step(si)
                 _sync()
                 cg_ms = (time.perf_counter() - t0) / 8 * 1000
 
@@ -315,10 +332,12 @@ def _probe_v18_cudagraph(base: Base, out: dict, synth_job):
                 loss_diff = round(abs(j_e.last_loss - j_g.last_loss), 5) if (j_e.last_loss is not None and j_g.last_loss is not None) else 999.0
                 rec = {
                     "bs": bs, "L": L, "r": r, "n_targets": len(tgs),
+                    "cg_ce": cg_ce_mode, "fused_adamw": fa_mode,
                     "eager_ms": round(eager_ms, 1),
                     "cg_ms": round(cg_ms, 1),
                     "speedup": round(eager_ms / cg_ms, 2),
                     "done_e": j_e.done_steps, "done_g": j_g.done_steps, "ovf_g": j_g.overflows,
+                    "ovf_events": ovf_events,
                     "failed_buckets": list(e_cg.graph_runner.failed_buckets),
                     "param_rel_diff": rel_diff, "loss_diff": loss_diff,
                     "peak_gb": round(torch.cuda.max_memory_allocated() / 2**30, 2),
@@ -373,7 +392,8 @@ def _probe_v18_shm_split(base: Base, out: dict, synth_job):
             ("hetero_bs4", 4, 400, 1000, 32),
         ):
             j_single = synth_job("sp", 64, bs, lo, hi, r=r, targets=list(TARGETS), seed=17)
-            j_split = copy.deepcopy(j_single)
+            j_split_q = copy.deepcopy(j_single)
+            j_split_s = copy.deepcopy(j_single)
             for _ in range(2):
                 e0.iterate([j_single])
             _sync()
@@ -383,8 +403,7 @@ def _probe_v18_shm_split(base: Base, out: dict, synth_job):
             _sync()
             single_ms = (time.perf_counter() - t0) / 5 * 1000
 
-            for mode_name, pool_arg in (("queue", None), ("shm", shm_pool)):
-                jr_m = copy.deepcopy(j_single) if mode_name == "queue" else j_split
+            for mode_name, pool_arg, jr_m in (("queue", None, j_split_q), ("shm", shm_pool, j_split_s)):
                 def run_split_once(jr, _pool=pool_arg):
                     tok = jr.next_step_tokens()
                     lr, rr, ntok, wt, wh = e0.prepare_split_step(jr, shm_pool=_pool, owner_idx=0)
