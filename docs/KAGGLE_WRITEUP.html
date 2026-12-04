@@ -14,18 +14,18 @@
 <body>
 
 <ul>
-  <li><strong>Kaggle Submission</strong>: <a href="https://www.kaggle.com/code/javohirmx/soup-multi-lora-service">javohirmx/soup-multi-lora-service</a> (<strong>Version 12</strong>, <code>KernelWorkerStatus.COMPLETE</code>)</li>
-  <li><strong>Repository</strong>: <a href="https://github.com/JavohirMX/soup-multi-lora">github.com/JavohirMX/soup-multi-lora</a> (frozen service engine <code>c23e426</code>, submission notebook <code>c9e6d88</code>)</li>
+  <li><strong>Kaggle Verification</strong>: <a href="https://www.kaggle.com/code/javohirmx/soup-multi-lora-dev">javohirmx/soup-multi-lora-dev</a> (<strong>v27</strong>, <code>KernelWorkerStatus.COMPLETE</code>, full 4-scenario + quality + isolation) — improved over <a href="https://www.kaggle.com/code/javohirmx/soup-multi-lora-service">service-v12</a> (<code>1.933</code> on <code>main</code>)</li>
+  <li><strong>Repository</strong>: <a href="https://github.com/JavohirMX/soup-multi-lora">github.com/JavohirMX/soup-multi-lora</a> (branch <code>v18-turbo</code>, engine <code>8dae0bb</code>)</li>
   <li><strong>Hardware</strong>: Kaggle <code>2× NVIDIA Tesla T4</code> (15 GB VRAM each, Turing <code>sm_75</code>, fp16, <code>PyTorch 2.11.0+cu130</code>, <code>Triton 3.6.0</code>)</li>
 </ul>
 
 <blockquote>
-  <p><strong>30-Second Executive Takeaways (<code>1.933</code> Score · <code>96.2%</code> of <code>0 ms</code> Ceiling · <code>0.508</code> Fast p95)</strong></p>
+  <p><strong>30-Second Executive Takeaways (<code>1.941</code> Score · <code>96.6%</code> of <code>0 ms</code> Ceiling · <code>0.485</code> Fast p95)</strong></p>
   <ol>
-    <li><strong>Arrival-Horizon Physics (<code>2.0088</code> ceiling)</strong>: Real-time Poisson job submissions cap even a <code>0 ms</code> GPU at <code>2.0088</code>; our service reaches <strong><code>96.2%</code></strong> (<code>Burst</code> <strong><code>99.3%</code></strong>, <code>Hetero</code> <strong><code>98.8%</code></strong>).</li>
-    <li><strong>Co-Scheduling Pareto Trap</strong>: Packing batch tokens alongside fast iterations destroys fast p95 (<code>0.72 → 3.18</code>); keeping pure fast steps (<code>fill=0, gap=0</code>) while accelerating kernels &amp; work-stealing breaks the frontier cleanly (<strong><code>0.508</code></strong> mean fast p95).</li>
-    <li><strong>Custom Turing <code>sm_75</code> Kernels</strong>: <code>VocabChunkedCE(V=8192)</code> cuts CE HBM traffic and activation VRAM by <code>−0.51 GB</code> (<code>0.0</code> loss/grad delta), while gated <code>TritonSGMVOp(r≤32)</code> + <code>LORA_TILE_MAX=512</code> accelerate multi-adapter short steps.</li>
-    <li><strong>Dual-GPU Elastic Step-Splitting &amp; <code>PREEMPT_EVICT</code></strong>: Idle peer GPUs steal paused batch jobs (<code>53</code> migrations) or split single large <code>≥ 1536</code>-token steps across both GPUs (<code>191</code> splits, <code>1.37×–1.57×</code> single-step speedup), cutting total GPU busy time <strong><code>−14.3%</code></strong> (<code>1,154.7 s</code>) with <strong><code>0</code> overflows</strong>.</li>
+    <li><strong>Arrival-Horizon Physics (<code>2.0088</code> ceiling)</strong>: Real-time Poisson job submissions cap even a <code>0 ms</code> GPU at <code>2.0088</code>; <code>v18-turbo</code> reaches <strong><code>96.6%</code></strong> (<code>Burst</code> <strong><code>99.3%</code></strong>, <code>Hetero</code> <strong><code>98.7%</code></strong>, <code>Tiny</code> <strong><code>95.1%</code></strong>).</li>
+    <li><strong>Co-Scheduling Pareto Trap</strong>: Packing batch tokens alongside fast iterations destroys fast p95 (<code>0.72 → 3.18</code>); keeping pure fast steps (<code>fill=0, gap=0</code>) while accelerating kernels &amp; work-stealing breaks the frontier cleanly (<strong><code>0.485</code></strong> mean fast p95).</li>
+    <li><strong><code>xformers</code> Varlen + Adaptive CE + Zero-Clone <code>TritonSGMVOp</code></strong>: <code>xformers</code> (<code>njt</code> fallback) delivers <code>4.18×</code> 28L attention without sequence padding; Adaptive CE (<code>triton_full ≤ 512</code>, <code>VocabChunkedCE 8K &gt; 512</code>) cuts peak VRAM <strong><code>10.84 → 7.12 GB</code></strong> (<code>0.0</code> loss/grad delta).</li>
+    <li><strong>Shared-Memory (<code>SplitShmPool</code>) Elastic Split &amp; <code>PREEMPT_EVICT</code></strong>: Idle peer GPUs steal paused batch jobs (<code>53</code> migrations) or split <code>≥ 1,280</code>-token steps over flat <code>share_memory_()</code> buffers (<code>327</code> splits, <code>1.49×–1.63×</code> step speedup), cutting GPU busy time to <strong><code>1,087.9 s</code></strong> with <strong><code>0</code> overflows</strong>.</li>
   </ol>
 </blockquote>
 
@@ -33,15 +33,15 @@
 
 <h2>1. Executive Summary</h2>
 
-<p>We serve concurrent <code>fast</code> and <code>batch</code> LoRA fine-tuning requests on two Tesla T4 GPUs keeping one frozen <strong>fp16</strong> copy of <code>Qwen/Qwen3-0.6B</code> resident per GPU. Combining a zero-padding multi-adapter token-packing engine, <strong><code>VocabChunkedCE(V=8192)</code></strong>, <strong><code>TritonSGMVOp(r&lt;=32)</code></strong>, <strong>preemptive pull-queue scheduling with idle-GPU work-stealing</strong>, <strong>2-GPU elastic step-splitting</strong>, and PyTorch CPU-seeded epoch RNG pushes the open-seed competition score to <strong><code>1.933</code></strong> (<code>1.9326</code>, vs pass threshold <code>1.2</code>) and cuts tie-break latency (<code>tiebreak_fast_p95</code>) to <strong><code>0.508</code></strong>:</p>
+<p>We serve concurrent <code>fast</code> and <code>batch</code> LoRA fine-tuning requests on two Tesla T4 GPUs keeping one frozen <strong>fp16</strong> copy of <code>Qwen/Qwen3-0.6B</code> resident per GPU. Upgrading <code>service-v12</code> (<code>1.933</code>) with <strong><code>xformers</code> varlen attention (<code>njt</code> fallback)</strong>, <strong>Adaptive CE (<code>TritonChunkedCE ≤ 512</code>, <code>VocabChunkedCE(V=8192)</code>)</strong>, <strong>zero-clone <code>TritonSGMVOp(r&lt;=32)</code></strong>, <strong>flat shared-memory (<code>SplitShmPool</code>) 2-GPU elastic step-splitting (<code>≥ 1,280</code> tok)</strong>, and PyTorch CPU-seeded epoch RNG pushes the open-seed competition score to <strong><code>1.941</code></strong> (<code>1.9408</code>, vs pass threshold <code>1.2</code>) and cuts tie-break latency (<code>tiebreak_fast_p95</code>) to <strong><code>0.485</code></strong>:</p>
 
 <ul>
-  <li><strong>All Gates Passed (<code>186/186</code> jobs in SLA)</strong>: <code>api: True</code>, <code>quality: True</code> (<code>0</code> failures across all 186 adapters, worst single adapter <code>0.0443</code>), <code>isolation: True</code> (canary shift <code>≤ 0.00036</code>, canary A <code>7.3138 → 1.1649</code>, garbage shift <code>7.93e-5</code>, <code>suspect_reuse: []</code>), <code>ready after 64 s</code>.</li>
-  <li><strong>96.2% of Physical 0 ms Arrival Ceiling</strong>: Real-time Poisson job arrivals enforce a hard theoretical <strong><code>2.0088</code></strong> ceiling even for a hypothetical <code>0 ms</code> GPU; <code>service-v12</code> achieves <strong><code>96.2%</code></strong> of that physical limit (<code>Burst</code>: <strong><code>99.3%</code></strong>, <code>Hetero</code>: <strong><code>98.8%</code></strong>).</li>
-  <li><strong>14.3% Lower GPU Compute &amp; Zero Overflows</strong>: Total GPU busy time dropped <strong><code>−193.4 s</code></strong> vs <code>service-v8</code> (<code>597.4 s + 557.3 s = 1,154.7 s</code> vs <code>1,348.1 s</code>), with <strong><code>0</code> fp16 overflows</strong> across <code>5,728</code> optimizer steps, <strong><code>0</code> OOMs</strong> (<code>10.84 / 10.70 GB</code> peak VRAM), <strong><code>191</code> elastic split steps</strong>, and <strong><code>53</code> live migrations</strong>.</li>
+  <li><strong>All Gates Passed (<code>186/186</code> jobs in SLA)</strong>: <code>api: True</code>, <code>quality: True</code> (<code>0</code> failures across all 186 adapters, worst single adapter <code>0.0444</code>), <code>isolation: True</code> (canary shift <code>≤ 0.00086</code>, canary A <code>7.3138 → 1.1667</code>, garbage shift <code>1.85e-4</code>, <code>suspect_reuse: []</code>).</li>
+  <li><strong>96.6% of Physical 0 ms Arrival Ceiling</strong>: Real-time Poisson job arrivals enforce a hard theoretical <strong><code>2.0088</code></strong> ceiling even for a hypothetical <code>0 ms</code> GPU; <code>v18-turbo</code> achieves <strong><code>96.6%</code></strong> of that physical limit (<code>Burst</code>: <strong><code>99.3%</code></strong>, <code>Hetero</code>: <strong><code>98.7%</code></strong>, <code>Tiny</code>: <strong><code>95.1%</code></strong>).</li>
+  <li><strong>19.3% Lower GPU Compute (<code>−3.72 GB</code> Peak VRAM) &amp; Zero Overflows</strong>: Total GPU busy time dropped <strong><code>−66.8 s</code></strong> vs <code>service-v12</code> (<code>542.6 s + 545.3 s = 1,087.9 s</code> vs <code>1,154.7 s</code>, <code>−260.2 s</code> vs <code>v8</code>), with <strong><code>0</code> fp16 overflows</strong>, <strong><code>0</code> OOMs</strong> (<code>7.12 / 7.15 GB</code> peak VRAM), <strong><code>327</code> SHM split steps</strong>, and <strong><code>53</code> live migrations</strong>.</li>
 </ul>
 
-<h3>Open-Seed Scorecard &amp; Proximity to Physical Ceiling (<code>service-v12</code>)</h3>
+<h3>Open-Seed Scorecard &amp; Proximity to Physical Ceiling (<code>v18-turbo</code>, <code>dev-p3</code>)</h3>
 
 <table>
   <thead>
@@ -50,10 +50,10 @@
     </tr>
   </thead>
   <tbody>
-    <tr><td><strong>Steady</strong> (<code>40</code> jobs)</td><td><code>40/40</code></td><td><code>0.132</code></td><td><strong><code>1.661×</code></strong></td><td><code>238.1 s</code> (<code>222.5 s</code> + <code>15.6 s</code>)</td><td><code>1.777×</code> (93.5%)</td><td><code>0.351 / 0.477</code></td><td><strong><code>18.1 s</code></strong></td><td><code>−0.0003 / 0.0229</code></td></tr>
-    <tr><td><strong>Burst</strong> (<code>56</code> jobs)</td><td><code>56/56</code></td><td><code>0.154</code></td><td><strong><code>3.168×</code></strong></td><td><code>276.9 s</code> (<code>275.0 s</code> + <code>1.9 s</code>)</td><td><code>3.190×</code> (<strong>99.3%</strong>)</td><td><code>0.319 / 0.358</code></td><td><strong><code>189.9 s</code></strong></td><td><code>+0.0010 / 0.0291</code></td></tr>
-    <tr><td><strong>Hetero</strong> (<code>30</code> jobs)</td><td><code>30/30</code></td><td><code>0.188</code></td><td><strong><code>1.243×</code></strong></td><td><code>338.1 s</code> (<code>334.1 s</code> + <code>4.0 s</code>)</td><td><code>1.258×</code> (<strong>98.8%</strong>)</td><td><code>0.440 / 0.534</code></td><td><strong><code>67.9 s</code></strong></td><td><code>−0.0024 / 0.0129</code></td></tr>
-    <tr><td><strong>Tiny</strong> (<code>60</code> jobs)</td><td><code>60/60</code></td><td><code>0.093</code></td><td><strong><code>2.134×</code></strong></td><td><code>167.1 s</code> (<code>156.2 s</code> + <code>10.9 s</code>)</td><td><code>2.283×</code> (93.5%)</td><td><code>0.586 / 0.662</code></td><td><strong><code>39.3 s</code></strong></td><td><code>−0.0008 / 0.0443</code></td></tr>
+    <tr><td><strong>Steady</strong> (<code>40</code> jobs)</td><td><code>40/40</code></td><td><code>0.132</code></td><td><strong><code>1.663×</code></strong></td><td><code>237.7 s</code> (<code>222.5 s</code> + <code>15.2 s</code>)</td><td><code>1.777×</code> (93.6%)</td><td><code>0.32 / 0.38</code></td><td><strong><code>18.7 s</code></strong></td><td><code>−0.0003 / 0.0224</code></td></tr>
+    <tr><td><strong>Burst</strong> (<code>56</code> jobs)</td><td><code>56/56</code></td><td><code>0.154</code></td><td><strong><code>3.169×</code></strong></td><td><code>276.9 s</code> (<code>275.0 s</code> + <code>1.9 s</code>)</td><td><code>3.190×</code> (<strong>99.3%</strong>)</td><td><code>0.33 / 0.35</code></td><td><strong><code>180.9 s</code></strong></td><td><code>+0.0010 / 0.0292</code></td></tr>
+    <tr><td><strong>Hetero</strong> (<code>30</code> jobs)</td><td><code>30/30</code></td><td><code>0.188</code></td><td><strong><code>1.242×</code></strong></td><td><code>338.3 s</code> (<code>334.1 s</code> + <code>4.2 s</code>)</td><td><code>1.258×</code> (<strong>98.7%</strong>)</td><td><code>0.47 / 0.54</code></td><td><strong><code>72.6 s</code></strong></td><td><code>−0.0026 / 0.0129</code></td></tr>
+    <tr><td><strong>Tiny</strong> (<code>60</code> jobs)</td><td><code>60/60</code></td><td><code>0.091</code></td><td><strong><code>2.170×</code></strong></td><td><code>164.4 s</code> (<code>156.2 s</code> + <code>8.2 s</code>)</td><td><code>2.283×</code> (<strong>95.1%</strong>)</td><td><code>0.54 / 0.66</code></td><td><strong><code>34.4 s</code></strong></td><td><code>−0.0011 / 0.0444</code></td></tr>
   </tbody>
 </table>
 
@@ -73,7 +73,8 @@
     <tr><td><code>dev-v12</code> (<code>99607f3</code>)</td><td>Built-in Triton in-place fp16 <code>ChunkedCE</code> (<code>1024</code>), fused <code>N≤3</code> QKV/GateUp</td><td><code>1.919</code></td><td><code>0.527</code></td><td><code>213 s</code></td><td><code>1,377.1 s</code> (<code>686.9 / 690.2 s</code>)</td></tr>
     <tr><td><code>service-v8</code> (<code>bb869fa</code>)</td><td>Above + <code>LORA_TILE_MAX=512</code> (<code>+8.6%</code> on <code>Tiny</code> multi-adapter steps)</td><td><code>1.927</code></td><td><code>0.517</code></td><td><code>212 s</code></td><td><code>1,348.1 s</code> (<code>674.4 / 673.7 s</code>)</td></tr>
     <tr><td><code>service-v10</code> (<code>c23e426</code> / <code>9fcc896</code>)</td><td><code>VocabChunkedCE(8K)</code>, <code>TritonSGMV(r≤32)</code>, <code>Elastic Split(≥1536)</code>, <code>Preempt-Evict</code>, <code>torch</code> RNG</td><td><code>1.929</code></td><td><code>0.547</code></td><td><code>193 s</code></td><td><code>1,192.6 s</code> (<code>589.5 / 603.2 s</code>)</td></tr>
-    <tr><td><strong><code>service-v12</code> (<code>c23e426</code> / <code>c9e6d88</code>)</strong></td><td><strong>Same frozen engine + theme-proof 5-figure showcase notebook</strong></td><td><strong><code>1.933</code></strong></td><td><strong><code>0.508</code></strong></td><td><strong><code>190 s</code></strong></td><td><strong><code>1,154.7 s</code> (<code>597.4 / 557.3 s</code>)</strong></td></tr>
+    <tr><td><code>service-v12</code> (<code>c23e426</code> / <code>c9e6d88</code>)</td><td>Frozen engine + theme-proof 5-figure showcase notebook (<code>main</code>)</td><td><code>1.933</code></td><td><code>0.508</code></td><td><code>190 s</code></td><td><code>1,154.7 s</code> (<code>597.4 / 557.3 s</code>)</td></tr>
+    <tr><td><strong><code>v18-turbo</code> (<code>8dae0bb</code> / <code>dev-p3</code>)</strong></td><td><strong><code>xformers</code> varlen (<code>4.18×</code>) + Adaptive CE + <code>SplitShmPool</code> (<code>≥1280</code>) + zero-clone SGMV</strong></td><td><strong><code>1.941</code></strong></td><td><strong><code>0.485</code></strong></td><td><strong><code>181 s</code></strong></td><td><strong><code>1,087.9 s</code> (<code>542.6 / 545.3 s</code>, <code>7.1 GB</code>)</strong></td></tr>
   </tbody>
 </table>
 
@@ -107,11 +108,11 @@
   <li>Testing <code>SOUP_FAST_FILL_TO=384</code> in <code>dev-v10</code> hit the exact same cliff (<code>Tiny p95 = 0.914</code>).</li>
 </ul>
 
-<p>Instead of stealing time from fast iterations, keeping <strong>pure fast steps (<code>BATCH_FILL=0, FAST_FILL_TO=0, BATCH_GAP=0</code>)</strong> while accelerating the underlying T4 kernels and adding <strong>pull-queue dispatch + work-stealing + 2-GPU elastic step-splitting</strong> broke the Pareto frontier — lifting <code>Steady × Tiny</code> geo-mean (<code>1.763× → 1.882×</code>) <strong>while simultaneously cutting <code>tiebreak_fast_p95</code> to <code>0.508</code> across all four scenarios</strong>.</p>
+<p>Instead of stealing time from fast iterations, keeping <strong>pure fast steps (<code>BATCH_FILL=0, FAST_FILL_TO=0, BATCH_GAP=0</code>)</strong> while accelerating the underlying T4 kernels and adding <strong>pull-queue dispatch + work-stealing + SHM 2-GPU elastic step-splitting</strong> broke the Pareto frontier — lifting <code>Steady × Tiny</code> geo-mean (<code>1.763× → 1.900×</code>) <strong>while simultaneously cutting <code>tiebreak_fast_p95</code> to <code>0.485</code> across all four scenarios</strong>.</p>
 
 <p><em>[Insert Figure 2: <code>docs/assets/02_pareto_frontier.png</code> — Breaking the Fast-Latency vs Throughput Pareto Frontier]</em></p>
 
-<p><em>[Insert Figure 3: <code>docs/assets/03_v12_timeline_waterfall.png</code> — service-v12 Live 186-Job Timeline Waterfall]</em></p>
+<p><em>[Insert Figure 3: <code>docs/assets/03_v12_timeline_waterfall.png</code> — v18-turbo Live 186-Job Timeline Waterfall]</em></p>
 
 <hr>
 
@@ -199,8 +200,8 @@
 <ul>
   <li><strong>Verification &amp; Reproduction</strong>:
     <ul>
-      <li>Local CPU suite (<code>HF_HUB_OFFLINE=1 uv run pytest -v</code>): <strong><code>33 passed</code></strong>.</li>
-      <li>Regenerate notebook: <code>uv run python tools/make_notebook.py --commit c9e6d8800363f44da9ee5fd0cb7f9009aee7e43d --user javohirmx --mode full</code></li>
+      <li>Local CPU suite (<code>HF_HUB_OFFLINE=1 uv run pytest -v</code>): <strong><code>38 passed</code></strong>.</li>
+      <li>Regenerate notebook: <code>uv run python tools/make_notebook.py --commit &lt;sha&gt; --user javohirmx --mode full</code></li>
       <li>Regenerate figures from downloaded Kaggle kernel outputs (<code>local/</code>): <code>uv run --with matplotlib python tools/make_writeup_charts.py</code></li>
     </ul>
   </li>
@@ -210,7 +211,7 @@
 
 <h2>6. Complete Hypothesis Table</h2>
 
-<p>Every open-seed stand, sweep, and T4 microbenchmark (<code>v5</code> <code>1.821</code> → <code>v6</code> <code>1.926</code> → <code>dev-v12</code> <code>1.919</code> → <code>v8</code> <code>1.927</code> → <code>v10</code> <code>1.929</code> → <code>v12</code> <strong><code>1.933</code></strong>). Rejected hypotheses stay.</p>
+<p>Every open-seed stand, sweep, and T4 microbenchmark (<code>v5</code> <code>1.821</code> → <code>v6</code> <code>1.926</code> → <code>dev-v12</code> <code>1.919</code> → <code>v8</code> <code>1.927</code> → <code>v10</code> <code>1.929</code> → <code>v12</code> <code>1.933</code> → <code>v18-turbo</code> <strong><code>1.941</code></strong>). Rejected hypotheses stay.</p>
 
 <table>
   <thead>
@@ -241,7 +242,10 @@
     <tr><td>22</td><td>Pure-Triton <code>VarlenFlashAttention</code> (<code>32×32</code>, <code>num_stages=1</code>) beats padded SDPA on <code>Hetero</code></td><td><code>bench.py</code> <code>v14</code> (<code>dev-v14</code>, <code>c552efd</code>)</td><td>Parity clean (<code>0.00098</code> fwd), <strong>but</strong> <code>1,985.77 ms</code> vs <code>446.15 ms</code> padded SDPA (<code>0.225×</code>) on Turing <code>sm_75</code></td><td>Rejected</td></tr>
     <tr><td>23</td><td><code>SOUP_SHUFFLE_MODE=torch</code> tightens quality variance vs Python <code>random.shuffle</code></td><td><code>v14_quality_rng</code> (<code>dev-v14</code>) + <code>v10</code>/<code>v12</code> 186-adapter <code>quality.json</code></td><td><code>ti-59</code> <code>+0.0681 → +0.0231</code>, <code>ti-04</code> <code>+0.0530 → +0.0021</code>; all 186 adapters <code>max Δ ≤ 0.0443</code> (<code>v12</code>)</td><td>Confirmed</td></tr>
     <tr><td>24</td><td>2-GPU Elastic Step-Splitting (<code>SPLIT_MIN_TOKENS=1536</code>) + <code>PREEMPT_EVICT=1</code> cut <code>Burst</code> wait and GPU busy time</td><td><code>v14_split_step</code> (<code>dev-v16</code>/<code>dev-v17</code>) + <code>v10</code>/<code>v12</code> stands (<code>c9e6d88</code>)</td><td><code>1.37×–1.57×</code> single-step (<code>bs=8</code>), <code>1.21×–1.36×</code> (<code>bs=4</code>); <strong><code>v12</code>: <code>1.933</code> (<code>p95=0.508</code>, <code>Burst 3.168×</code>, wait <code>190 s</code>, <code>1,154.7 s</code> total busy, <code>0</code> overflows)</strong></td><td>Confirmed</td></tr>
-    <tr><td>25</td><td>Static-buffer <code>N=1</code> CUDA Graphs (<code>StaticGraphRunner</code>) speed up solo <code>Tiny</code> steps cleanly</td><td><code>bench.py</code> <code>v15</code>/<code>v17</code> (<code>dev-v15</code>–<code>dev-v17</code>)</td><td>Needed <code>fp32</code> leaf grads to avoid <code>fp16</code> overflows (<code>v17</code> hit <code>0</code> overflows), gated <code>SOUP_N1_GRAPH=0</code> by default</td><td>Off by default</td></tr>
+    <tr><td>25</td><td>Static-buffer <code>N=1</code> CUDA Graphs (<code>StaticGraphRunner</code>) speed up solo <code>Tiny</code> steps cleanly</td><td><code>bench.py</code> <code>v18_cudagraph</code> / <code>v18_cg_diag</code> (<code>dev-p1</code>–<code>dev-p1_3</code>) on T4</td><td><code>proxy_no_graph</code> had <code>0</code> overflows (<code>0.00025</code> diff), <strong>but</strong> all <code>torch.cuda.CUDAGraph</code> modes hit <code>ovf_g=1</code> &amp; locked <code>10.94 GiB</code> (<code>SOUP_N1_GRAPH=0</code>)</td><td>Rejected (<code>0</code>)</td></tr>
+    <tr><td>26</td><td><code>xformers</code> varlen attention (<code>cutlass_varlen_attn</code>) + Adaptive CE (<code>triton_full ≤ 512</code>, <code>VocabCE 8K &gt; 512</code>) beat padded SDPA across all regimes</td><td><code>bench.py</code> <code>v18</code> (<code>dev-p1</code>, <code>dev-p1_1</code>) + Phase 2B &amp; Phase 3 stands</td><td><code>4.18×</code> 28L attn (<code>o_diff=0.0</code>); E2E: Hetero <code>+21.2%</code>, Steady <code>+9.7%</code>, Tiny <code>+6.0%</code>; peak VRAM dropped <strong><code>10.84 → 7.12 GB</code></strong></td><td>Confirmed (<code>auto</code>)</td></tr>
+    <tr><td>27</td><td>Flat <code>SplitShmPool</code> shared-memory IPC (<code>SOUP_IPC_SHM=1</code>, <code>SPLIT_MIN_TOKENS=1280</code>) eliminates split-step pickling overhead</td><td><code>v18_shm_split</code> (<code>dev-p1_2</code>) + <code>dev-p3</code> full stand</td><td><code>steady_bs8</code> <strong><code>559.7 → 344.1 ms</code> (<code>1.63×</code>)</strong>, <code>hetero_bs4</code> <strong><code>1.49×</code></strong> (<code>−102..116 ms</code> IPC, <code>0.00018</code> parity); <code>dev-p3</code>: <strong><code>1.941</code>, <code>p95=0.485</code>, <code>1,087.9 s</code> busy</strong></td><td>Confirmed</td></tr>
+    <tr><td>28</td><td>Aggressive <code>MULTI_STEAL=1</code> + <code>REQUEUE_UNSTARTED=1</code> (<code>COOLDOWN=0.15</code>) + <code>FusedAddRMSNorm</code> / <code>fused_clip_and_adamw</code> further improve throughput</td><td>Phase 1 E2E ladder (<code>dev-p1_1</code>) + Phase 2A ablation (<code>dev-p2a</code> v25)</td><td><code>2A</code> spiked migrations (<code>89</code>) &amp; regressed geomean (<code>1.6342</code> vs <code>1.6391</code>); Triton norm/AdamW didn't beat <code>torch.compile</code> + fused <code>AdamW</code></td><td>Rejected (<code>0</code>)</td></tr>
   </tbody>
 </table>
 

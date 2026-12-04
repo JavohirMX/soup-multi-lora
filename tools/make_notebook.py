@@ -744,8 +744,8 @@ print_env_banner(COMMIT, KIT)
 **Navigation:** [Overview](#overview) · [Architecture](#architecture) · [Environment & Harness](#harness) · [Live Scorecard & Telemetry](#scorecard) · [Contract Audit](#audit)
 
 > **Submission Highlights (`javohirmx/soup-multi-lora-service`)**
-> - **Near-Ceiling Throughput**: Packs variable-length adapters with zero sequence padding across `2× Tesla T4` GPUs using fused base weights, `VocabChunkedCE`, and `TritonSGMVOp`.
-> - **Fast-Tier SLA Protection**: Central pull-queue scheduler with strict fast-first preemption (`PREEMPT_EVICT`) and **2-GPU elastic step-splitting** (`≥ 1,536` tok/step).
+> - **Near-Ceiling Throughput**: Packs variable-length adapters with zero sequence padding across `2× Tesla T4` GPUs using fused base weights, `xformers` varlen attention (`njt` fallback), Adaptive CE (`TritonChunkedCE` `≤ 512`, `VocabChunkedCE` `V=8192`), and `TritonSGMVOp`.
+> - **Fast-Tier SLA Protection**: Central pull-queue scheduler with strict fast-first preemption (`PREEMPT_EVICT`) and **shared-memory (`SplitShmPool`) 2-GPU elastic step-splitting** (`≥ 1,280` tok/step).
 > - **Strict Parity & Zero Leakage**: Frozen `fp16` base, `float32` per-adapter AdamW slabs, `torch` CPU-seeded step RNG, exact `soup-cli==0.78.0` formatting, and immediate adapter cleanup.
 
 ---
@@ -755,13 +755,13 @@ print_env_banner(COMMIT, KIT)
 
 | Layer | Component | Key Optimization | Verified Impact |
 |---|---|---|---|
-| **Base Model** | `model.py` · `Base`, `Forward` | Fused `qkv_proj` / `gate_up_proj`, compiled RMS/RoPE/SwiGLU, hoisted `bt.pos`, direct `B=1` SDPA | Cuts GEMM launches and indexing overhead by 28× per step |
-| **Kernels & VRAM** | `triton_kernels.py`, `model.py` | `VocabChunkedCE(V=8192)`, `TritonSGMVOp(r≤32)`, tiled `torch.bmm` (`tile≤512`) | **−0.51 GB** HBM, **+6.6%** short-tile throughput, exact CE parity |
-| **Dual-GPU Pull Queue** | `api.py`, `worker.py` | Fast-first dispatch (`_rr`), central batch pull (`CAP=6144`), `LRSF` above `120s` slack, `PREEMPT_EVICT` | Keeps Fast `p95 ~0.40×–0.72×`; reaches **99%** arrival ceiling on Burst |
-| **2-GPU Elastic Split** | `engine.py`, `worker.py` | Splits single large steps (`≥ 1,536` tok) across idle peer GPU via `fp16` weights / `fp32` grad merge | **1.37×–1.57×** single-step speedup; cuts heavy fast-job tail |
-| **Quality & Isolation** | `engine.py`, `export.py` | PyTorch-seeded epoch RNG (`torch` mode), overflow guards, 2-file `.tar` export, immediate GPU free | **0** overflows, **0** OOMs, `186/186` quality pass (`max Δloss ≤ 0.045`) |
+| **Base Model & Varlen Attn** | `model.py` · `Base`, `Forward`, `cutlass_varlen_attn` | Fused `qkv_proj` / `gate_up_proj`, compiled RMS/RoPE/SwiGLU, `xformers` varlen attention (`njt` fallback, `min_pad=1.01`) | **3.97×–4.18×** 28L attention (`+21.2%` E2E on Hetero), zero sequence-padding waste |
+| **Kernels & VRAM** | `triton_kernels.py`, `model.py` | Adaptive CE (`triton_full` `≤512`, `VocabChunkedCE(V=8192)` `>512`), zero-clone `TritonSGMVOp(r≤32)`, zero-cat MLP LoRA | **7.12 / 7.15 GB** peak VRAM (`−3.7 GB` vs `v12`), exact CE parity |
+| **Dual-GPU Pull Queue** | `api.py`, `worker.py` | Fast-first dispatch (`_rr`), central batch pull (`CAP=6144`), `LRSF` above `120s` slack, `PREEMPT_EVICT` | Cuts mean fast p95 to **`0.485`** (`Steady 0.384`); **96.6%** of `0 ms` ceiling |
+| **2-GPU Elastic Split (`SHM`)** | `engine.py`, `worker.py`, `ipc_shm.py` | Flat `SplitShmPool` shared-memory weight/grad transfer for single steps `≥ 1,280` tok across idle peer GPU | **1.49×–1.63×** single-step speedup (`−100+ ms` IPC); `327` splits cleanly executed |
+| **Quality & Isolation** | `engine.py`, `export.py` | PyTorch-seeded epoch RNG (`torch` mode), overflow guards, cached-config 2-file `.tar` export, immediate GPU free | **0** overflows, **0** OOMs, `186/186` quality pass (`max Δloss ≤ 0.0444`) |
 
-**Active Runtime Profile:** `MB_TOKENS=4096` · `ITER_TOKENS=4096` · `CE_MODE=vocab (V=8192)` · `SGMV=1 (r≤32)` · `ELASTIC_SPLIT=1 (≥1536 tok)` · `PREEMPT_EVICT=1` · `SHUFFLE=torch` · `N1_GRAPH=0`
+**Active Runtime Profile:** `MB_TOKENS=4096` · `ITER_TOKENS=4096` · `VARLEN=auto (xformers, min_pad=1.01)` · `CE_MODE=adaptive (full≤512, V=8192)` · `SGMV=1 (r≤32)` · `ELASTIC_SPLIT=1 (SHM, ≥1280 tok)` · `PREEMPT_EVICT=1` · `SHUFFLE=torch` · `N1_GRAPH=0`
 """),
             md("""
 <a id="harness"></a>

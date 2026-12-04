@@ -284,3 +284,39 @@ Fixed two Kaggle Dark-Mode rendering issues in the full submission notebook (`c9
 | Burst | 56/56 | 0.154 | **3.168** | 276.9 s (`1.9 s`) | 0.319 / 0.358 | **189.9 s** | +0.0010 / 0.0291 |
 | Hetero | 30/30 | 0.188 | **1.243** | 338.1 s (`4.0 s`) | 0.440 / 0.534 | 67.9 s | −0.0024 / 0.0129 |
 | Tiny | 60/60 | 0.093 | **2.134** | 167.1 s (`10.9 s`) | 0.586 / 0.662 | 39.3 s | −0.0008 / **0.0443** |
+
+---
+
+## 15. `v18-turbo` Branch — Phased Kernels, Shared-Memory Split-Step & Ablations (`dev-p1` – `dev-p3`)
+
+### Phase 1 Microbenchmarks (`dev-p1` v21, `dev-p1_1` v22, `dev-p1_2` v23, `dev-p1_3` v24)
+
+All new `SOUP_*` flags were kept gated OFF by default while benchmarking each component in isolation on Kaggle `2× Tesla T4` (`PyTorch 2.11.0+cu130`):
+
+- **`xformers` Varlen Attention (`cutlass_varlen_attn`)**: `xformers.ops.memory_efficient_attention` ran 28-layer Hetero (`T=2,688`, `BL=7,680`, `pad_ratio=2.86`) in **`110.98–113.26 ms` vs `440.71–473.4 ms` padded SDPA (`3.97×–4.18×`)**, beating PyTorch native jagged nested tensors (`njt`: `318.57–329.04 ms`, `1.34×–1.49×`) with `o_diff=0.0, dq_diff=0.00024`. E2E step throughput beat padded baseline across **all** regimes: Hetero `3,925 → 4,757 tok/s` (**`+21.2%`**), Steady `3,931 → 4,314 tok/s` (**`+9.7%`**), and Tiny (`N=8`) `3,443 → 3,650 tok/s` (**`+6.0%`**, whereas `njt` regressed Tiny to `3,215 tok/s`). **Confirmed** (`SOUP_VARLEN_BACKEND=auto` → `xformers` with `njt` fallback, `MIN_PAD=1.01`).
+- **`SplitShmPool` 2-GPU Elastic Split-Step (`ipc_shm.py`)**: Flat `share_memory_()` weight (`fp16`) / grad (`fp32`) IPC cut split-step latency by **`~102–116 ms`** vs multiprocessing `Queue` pickling: `steady_bs8` (`~2.8K` tok) **`559.7 ms (single) → 417.6 ms (queue) → 344.1 ms (shm, 1.63×)`** (`param_rel_diff=0.00056`); `hetero_bs4` (`~2.8K` tok) **`645.7 → 549.7 (queue) → 434.0 ms (shm, 1.49×)`** (`param_rel_diff=0.00018`); `steady_bs8_small` (`~880` tok) `202.0 ms (single) vs 231.8 ms (shm, 0.87×)` placed the exact breakeven at **`SOUP_SPLIT_MIN_TOKENS=1280`**. **Confirmed.**
+- **Adaptive CE (`SOUP_CE_MODE=adaptive, CE_FULL_MAX=512`)**: Single-pass `TritonChunkedCE` beat `VocabChunkedCE` for `n_tok ≤ 512` (`4.92 vs 6.08 ms` at 64 tok; `23.29 vs 24.53 ms` at 512 tok; `0.0` loss/grad delta), while `VocabChunkedCE(8192)` won `n_tok = 2048` (`86.90 ms`, `1.22 vs 1.74 GB`). **Confirmed.**
+- **`FusedAddRMSNorm` & `fused_clip_and_adamw`**: Verified parity (`rms_parity ≤ 0.0039`), but PyTorch `@torch.compile(_rms_impl)` + multi-tensor `AdamW(fused=True)` matched or edged them in E2E microbenchmarks (`544.1 / 1301.5 ms` vs `548.1 / 1318.0 ms`). **Left OFF (`0`).**
+- **Static `N=1` CUDA Graphs (`StaticGraphRunner`)**: Eager `_static_hidden` (`proxy_no_graph`) ran `10/10` steps cleanly with `0` overflows (`param_rel_diff=0.00116`), **but** every `torch.cuda.CUDAGraph` capture variant (`cg_single_own_pool`, `cg_warmup_shared_pool`, `cg_math_sdpa`, `cg_chunked_ce`) hit `ovf_g = 1` and locked **`10.94 GiB` in CUDA Graph private pools** (OOM on `14.56 GiB` T4). **Rejected (`SOUP_N1_GRAPH=0`).**
+
+### Phase 2 Isolated Stand Ablations (`steady,tiny,hetero` + `stand_quality.py`)
+
+- **Phase 2A (`dev-p2a` v25 — Scheduler + `SplitShmPool` ONLY, `v12` kernels)**: Added `REQUEUE_UNSTARTED=1`, `MULTI_STEAL=1`, `STRANDED_SPLIT=1`, `STEAL_COOLDOWN_S=0.15`, `IPC_SHM=1` (`SPLIT_MIN_TOKENS=1280`). `migrations` spiked to `89` (across 3 scenarios) and `split_steps` to `284`; 3-scenario geomean drifted `1.6391 → 1.6342` as aggressive stealing added migration thrashing (`Hetero fast_p95: 0.534 → 0.560`, `batch_max_wait: 67.9 → 73.6 s`). **Aggressive multi-steal / requeue flags reverted OFF (`0`).**
+- **Phase 2B (`dev-p2b` v26 — `SplitShmPool` + `xformers` + Adaptive CE, `v12` scheduling)**: Kept `SOUP_IPC_SHM=1` (`SPLIT_MIN_TOKENS=1280`) with `v12` scheduling (`MULTI_STEAL=0`, `REQUEUE_UNSTARTED=0`) and turned on `xformers` varlen (`min_pad=1.01`) + Adaptive CE (`CE_FULL_MAX=512`). Worker GPU busy time dropped **`767.9 s (2A) → 707.7 s (2B, −60.2 s)`**, peak VRAM fell **`10.16 → 6.16 GB`**, `migrations` returned to `48`, **Steady `fast_p95` plunged `0.477 → 0.352` (`−26%`)**, Steady ratio rose `1.661 → 1.678`, Tiny ratio rose `2.134 → 2.161`, Hetero `batch_max_wait` dropped `67.9 → 62.7 s`, and 3-scenario geomean jumped to **`1.6514`** (`ready=68.1 s`, `0` overflows, all quality gates passed).
+- **Phase 2C (CUDA Graphs)**: Skipped after Phase 1 failure on T4 `sm_75`.
+
+### Phase 3 Full 4-Scenario + Isolation Validation (`dev-p3` v27, `COMPLETE` on `v18-turbo` `8dae0bb`)
+
+Promoted the verified Phase 1 + 2B defaults (`SOUP_IPC_SHM=1`, `SPLIT_MIN_TOKENS=1280`, `SOUP_VARLEN_BACKEND=auto`, `SOUP_CE_MODE=adaptive`, `CE_FULL_MAX=512`) cleanly on `v18-turbo` (`38/38` local CPU tests passing) and ran the full competition harness (`run_stand.sh`, all 4 scenarios + 186-adapter quality + isolation):
+
+- **Score**: **`1.941`** (`1.9408`, **new best**, **`96.6%`** of the `2.0088` `0 ms` arrival ceiling)
+- **Tie-break `fast_p95`**: **`0.485`** (**down from `0.508` in `v12`**)
+- **Gates**: `api: True`, `quality: True` (`186/186`, max `Δ = 0.0444`), `isolation: True` (`canary ≤ 0.00086`, `canary_A: 7.3138 → 1.1667`, `garbage Δ = 1.85e-4`, `suspect_reuse: []`), `all_four_scenarios: True`, `186/186` in SLA
+- **Workers & Headroom**: GPU 0/1 busy **`542.6 s / 545.3 s` (`1,087.9 s` total — `−66.8 s` vs `v12` and `−260.2 s` / `−19.3%` vs `v8`)**, **`0` overflows**, **`0` OOMs**, peak VRAM **`7.12 / 7.15 GB` (`−3.72 GB` vs `v12`, >7.4 GB headroom)**, **`327` SHM split steps**, **`53` live migrations**
+
+| scenario | on time | gpu-h | ratio | makespan (`tail` after `max_arr`) | fast p50 / p95 | batch max wait | loss mean / max |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Steady | 40/40 | 0.132 | **1.663** | 237.7 s (`15.2 s`) | 0.32 / **0.38** | 18.7 s | −0.0003 / 0.0224 |
+| Burst | 56/56 | 0.154 | **3.169** | 276.9 s (`1.9 s`) | 0.33 / **0.35** | **180.9 s** | +0.0010 / 0.0292 |
+| Hetero | 30/30 | 0.188 | **1.242** | 338.3 s (`4.2 s`) | 0.47 / 0.54 | 72.6 s | −0.0026 / 0.0129 |
+| Tiny | 60/60 | 0.091 | **2.170** | 164.4 s (`8.2 s`) | 0.54 / 0.66 | **34.4 s** | −0.0011 / **0.0444** |
